@@ -843,3 +843,176 @@ diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/epg/
  
      @Test
      fun isSupport_xmlAndTextOnly() {
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/entities/epgsource/EpgSource.kt b/core/data/src/main/java/com/github/mytv/core/data/entities/epgsource/EpgSource.kt
+--- a/core/data/src/main/java/com/github/mytv/core/data/entities/epgsource/EpgSource.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/entities/epgsource/EpgSource.kt
+@@ -78,7 +78,7 @@
+      * 缓存文件名（相对内部缓存目录），仅用于展示等场景；实际读写见 [cacheFile]。
+      */
+     fun cacheFileName(ext: String) =
+-        "${cacheDir.name}/epg_source_${hashCode().toUInt().toString(16)}.$ext"
++        "${CACHE_DIRECTORY_NAME}/epg_source_${hashCode().toUInt().toString(16)}.$ext"
+ 
+     /**
+      * 该源缓存文件：[externalStorage] 开启且外部目录可用时位于外部存储，否则位于内部缓存目录。
+@@ -94,13 +94,15 @@
+         get() = externalStorage && externalCacheDir != null
+ 
+     companion object {
++        private const val CACHE_DIRECTORY_NAME = "epg_source_cache"
++
+         /** 内部缓存目录 */
+-        val cacheDir by lazy { File(Globals.cacheDir, "epg_source_cache") }
++        val cacheDir by lazy { File(Globals.cacheDir, CACHE_DIRECTORY_NAME) }
+ 
+         /** 外部存储缓存目录，外部存储不可用时为 null */
+         val externalCacheDir: File?
+             get() = runCatching {
+-                Globals.context.getExternalFilesDir(null)?.let { File(it, "epg_source_cache") }
++                Globals.context.getExternalFilesDir(null)?.let { File(it, CACHE_DIRECTORY_NAME) }
+             }.getOrNull()
+ 
+         /**
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt
+--- a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt
+@@ -47,6 +47,23 @@
+             var tvbusCore: String? = null
+             lines.forEach { line ->
+                 if (line.isBlank()) return@forEach
++                // Standalone Host= directives apply globally before the first entry,
++                // or to the active entry between EXTINF and its stream URL.
++                val trimmedLine = line.trim()
++                if (trimmedLine.startsWith("Host=", ignoreCase = true)) {
++                    val hosts = trimmedLine.substringAfter('=').split(';').mapNotNull { rule ->
++                        val parts = rule.split('=', limit = 2)
++                        if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
++                            parts[0].trim().lowercase() to parts[1].trim()
++                        } else null
++                    }.toMap()
++                    if (groupNameList.isEmpty() || !acceptNewConfig) {
++                        globalHosts.putAll(hosts)
++                    } else {
++                        addedChannel = addedChannel.copy(hosts = addedChannel.hosts + hosts)
++                    }
++                    return@forEach
++                }
+                 if (line.startsWith("#EXTKU9OPT")) {
+                     val parsed = IptvParser.parseGroupConfig(
+                         line.substringAfter("#EXTKU9OPT:")
+@@ -177,7 +194,7 @@
+                         httpCookie = httpCookie ?: addedChannel.httpCookie,
+                         playbackType = playbackType,
+                         playbackFormat = playbackFormat,
+-                        hosts = host + globalHosts,
++                        hosts = globalHosts + addedChannel.hosts + host,
+                     )
+                 } else {
+                     if (line.startsWith("#KODIPROP:inputstream.adaptive.manifest_type")) {
+@@ -233,7 +250,7 @@
+                                 parts[0].trim().lowercase() to parts[1].trim()
+                             } else null
+                         }.toMap()
+-                        addedChannel = addedChannel.copy(hosts = host + globalHosts)
++                        addedChannel = addedChannel.copy(hosts = globalHosts + addedChannel.hosts + host)
+                     }
+                     // tvbus provider 配置（JSON 里可能带逗号和 #，整行收下，不按频道行拆）
+                     else if (line.startsWith("#core#")) {
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTest.kt
+--- a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTest.kt
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTest.kt
+@@ -13,7 +13,7 @@
+         val channels = parser.parse(
+             """
+             #EXTM3U
+-            Host=live\\.example\\.com=1.1.1.1;cdn\\.example\\.com=2.2.2.2,2.2.2.3
++            Host=live\.example\.com=1.1.1.1;cdn\.example\.com=2.2.2.2,2.2.2.3
+             #EXTINF:-1 group-title="新闻",CCTV-1
+             http://live.example.com/live.m3u8
+             #EXTINF:-1 group-title="体育",CCTV-5
+@@ -36,9 +36,9 @@
+         val channels = parser.parse(
+             """
+             #EXTM3U
+-            Host=global\\.example\\.com=1.1.1.1
++            Host=global\.example\.com=1.1.1.1
+             #EXTINF:-1 group-title="新闻",CCTV-1
+-            Host=global\\.example\\.com=2.2.2.2;entry\\.example\\.com=3.3.3.3
++            Host=global\.example\.com=2.2.2.2;entry\.example\.com=3.3.3.3
+             http://global.example.com/live1.m3u8
+             #EXTINF:-1 group-title="体育",CCTV-5
+             http://global.example.com/live2.m3u8
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTvbusCoreTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTvbusCoreTest.kt
+--- a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTvbusCoreTest.kt
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParserTvbusCoreTest.kt
+@@ -1,15 +1,33 @@
+ package com.github.mytv.core.data.repositories.iptv.parser
+ 
+ import com.github.mytv.core.data.repositories.iptv.parser.IptvParser.ChannelItem.Companion.toChannelGroupList
++import com.github.mytv.core.data.utils.ChannelAlias
+ import kotlinx.coroutines.runBlocking
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertNotNull
+ import org.junit.Assert.assertNull
+ import org.junit.Test
++import org.junit.Before
++import org.junit.After
+ 
+ class M3uIptvParserTvbusCoreTest {
+ 
+     private val parser = M3uIptvParser()
++
++    private var previousAlias: String? = null
++
++    @Before
++    fun setUpAliases() {
++        previousAlias = ChannelAlias.configuredDefaultAlias
++        ChannelAlias.configuredDefaultAlias = "{}"
++        runBlocking { ChannelAlias.refresh() }
++    }
++
++    @After
++    fun restoreAliases() {
++        ChannelAlias.configuredDefaultAlias = previousAlias
++        runBlocking { ChannelAlias.refresh() }
++    }
+ 
+     /** 配置 JSON 里带 `#`、逗号和冒号，必须整行收下，不能被当成频道地址拆开 */
+     private val coreJson =
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/TxtIptvParserTvbusCoreTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/TxtIptvParserTvbusCoreTest.kt
+--- a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/TxtIptvParserTvbusCoreTest.kt
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/parser/TxtIptvParserTvbusCoreTest.kt
+@@ -1,15 +1,33 @@
+ package com.github.mytv.core.data.repositories.iptv.parser
+ 
+ import com.github.mytv.core.data.repositories.iptv.parser.IptvParser.ChannelItem.Companion.toChannelGroupList
++import com.github.mytv.core.data.utils.ChannelAlias
+ import kotlinx.coroutines.runBlocking
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertNotNull
+ import org.junit.Assert.assertNull
+ import org.junit.Test
++import org.junit.Before
++import org.junit.After
+ 
+ class TxtIptvParserTvbusCoreTest {
+ 
+     private val parser = TxtIptvParser()
++
++    private var previousAlias: String? = null
++
++    @Before
++    fun setUpAliases() {
++        previousAlias = ChannelAlias.configuredDefaultAlias
++        ChannelAlias.configuredDefaultAlias = "{}"
++        runBlocking { ChannelAlias.refresh() }
++    }
++
++    @After
++    fun restoreAliases() {
++        ChannelAlias.configuredDefaultAlias = previousAlias
++        runBlocking { ChannelAlias.refresh() }
++    }
+ 
+     /** 配置 JSON 里带 `#`、逗号和冒号，必须整行收下，不能被当成频道行或参数拆开 */
+     private val coreJson =
