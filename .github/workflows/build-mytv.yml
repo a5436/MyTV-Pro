@@ -1,0 +1,72 @@
+name: Build MyTV-Pro
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'mytv-smart-live.patch'
+      - '.github/workflows/build-mytv.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mytv-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout private patch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout pinned upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: mytv-android/mytv-android
+          ref: 49f4232e961f316240721b34180ce2906017c571
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply enhancements
+        working-directory: upstream
+        run: |
+          git apply --check ../mytv-smart-live.patch
+          git apply ../mytv-smart-live.patch
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+      - name: Install Android SDK platform
+        run: sdkmanager --install 'platforms;android-37'
+      - name: Create temporary test signing key
+        run: |
+          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass android -keypass android -alias androiddebugkey -dname 'CN=MyTV-Pro Test' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
+          echo "KEYSTORE=$RUNNER_TEMP/mytv-test.jks" >> "$GITHUB_ENV"
+          echo 'KEYSTORE_PASSWORD=android' >> "$GITHUB_ENV"
+          echo 'KEY_ALIAS=androiddebugkey' >> "$GITHUB_ENV"
+          echo 'KEY_PASSWORD=android' >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+      - name: Run tests and compile APKs
+        working-directory: upstream
+        run: |
+          bash ./gradlew --no-daemon --no-parallel --max-workers=2 :core:data:testDebugUnitTest :tv:assembleOriginalDebug --stacktrace
+      - name: Collect APKs and checksums
+        run: |
+          mkdir -p dist
+          find upstream/tv/build/outputs/apk/original/debug -type f -name '*.apk' -exec cp {} dist/ \\;
+          cd dist
+          ls -lh *.apk
+          sha256sum *.apk > SHA256SUMS.txt
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyTV-Pro-test-apks
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
