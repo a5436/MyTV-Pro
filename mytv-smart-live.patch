@@ -1,0 +1,793 @@
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/entities/channel/ChannelLine.kt b/core/data/src/main/java/com/github/mytv/core/data/entities/channel/ChannelLine.kt
+index 7b6fe40..8ba2295 100644
+--- a/core/data/src/main/java/com/github/mytv/core/data/entities/channel/ChannelLine.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/entities/channel/ChannelLine.kt
+@@ -70,7 +70,11 @@ data class ChannelLine(
+      * 同 [tvbusCore] 只随 JSON 走、不落库。
+      */
+     val subSourceName: String? = null,
++
+     var proceedUrl: String? = null,
++
++    /** Original group-level options of this aggregated line, not those of the merged display group. */
++    val aggregateGroupConfig: Map<String, String>? = null,
+ ) {
+     val playableUrl:String
+         get() = (proceedUrl ?: url).getPlayableUrl()
+@@ -94,6 +98,7 @@ data class ChannelLine(
+             && hosts == other.hosts && stalkerNeedsCreateLink == other.stalkerNeedsCreateLink
+             && stalkerStreamId == other.stalkerStreamId && tvbusCore == other.tvbusCore
+             && fusionId == other.fusionId && subSourceName == other.subSourceName
++            && aggregateGroupConfig == other.aggregateGroupConfig
+     }
+ 
+     override fun hashCode(): Int {
+@@ -117,6 +122,7 @@ data class ChannelLine(
+         // 为空时不参与：频道 hash 含线路 hash，已存的上次播放 / 历史快照要和升级后新解析的频道对得上
+         fusionId?.let { result = 31 * result + it.hashCode() }
+         subSourceName?.let { result = 31 * result + it.hashCode() }
++        aggregateGroupConfig?.let { result = 31 * result + it.hashCode() }
+         return result
+     }
+ 
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/AggregatedChannelMerger.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/AggregatedChannelMerger.kt
+index 59ce38e..19c6ff4 100644
+--- a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/AggregatedChannelMerger.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/AggregatedChannelMerger.kt
+@@ -12,7 +12,7 @@ import com.github.mytv.core.data.entities.channel.ChannelList
+  *
+  * 把多个订阅源的频道列表按标准频道名（standardName）归并为同一频道的多线路：
+  * - 分组按首次出现顺序保留，同名频道归入首次出现的分组
+- * - 线路按源顺序拼接（越早的源优先级越高），并按 URL 去重
++ * - 线路按源顺序拼接（未实测时作为候选顺序），并按播放参数去重
+  * - 频道元数据（台标/节目单名/节目单ID）取首个非空值
+  * - 每条线路记下来源子源名（[ChannelLine.subSourceName]），线路面板据此显示「来自 xxx」
+  */
+@@ -25,10 +25,7 @@ object AggregatedChannelMerger {
+         subSourceNames: List<String> = emptyList(),
+     ): ChannelGroupList {
+         val validLists = channelGroupLists.withIndex().filter { it.value.isNotEmpty() }
+-        if (validLists.size <= 1) {
+-            val single = validLists.firstOrNull() ?: return ChannelGroupList()
+-            return single.value.withSubSourceName(subSourceNames.getOrNull(single.index))
+-        }
++        if (validLists.isEmpty()) return ChannelGroupList()
+ 
+         val groups = mutableListOf<MutableGroup>()
+         val groupIdxByName = LinkedHashMap<String, Int>()
+@@ -45,7 +42,20 @@ object AggregatedChannelMerger {
+                 val channelList = groups[groupIdx].channels
+ 
+                 group.channelList.forEach { channel ->
+-                    val key = channel.standardName.ifBlank { channel.name }
++                    val standard = ChannelMergeIdentity.canonical(channel.standardName.ifBlank { channel.name })
++                    val key = ChannelMergeIdentity.key(standard)
++                    val prepared = channel.copy(
++                        name = standard.ifBlank { channel.name },
++                        standardName = standard.ifBlank { channel.standardName },
++                        lineList = ChannelLineList(
++                            channel.lineList.map { line ->
++                                line.withSubSourceName(subSourceName).copy(
++                                    name = line.name ?: channel.name,
++                                    aggregateGroupConfig = line.aggregateGroupConfig ?: group.config,
++                                )
++                            }.distinctBy(ChannelMergeIdentity::lineIdentity)
++                        )
++                    )
+                     val position = key.takeIf { it.isNotBlank() }
+                         ?.let { channelPositionByKey[it] }
+ 
+@@ -53,21 +63,23 @@ object AggregatedChannelMerger {
+                         key.takeIf { it.isNotBlank() }?.let {
+                             channelPositionByKey[it] = groupIdx to channelList.size
+                         }
+-                        channelList.add(channel.withSubSourceName(subSourceName))
++                        channelList.add(prepared)
+                     } else {
+                         val (prevGroupIdx, prevChannelIdx) = position
+                         val prevChannel = groups[prevGroupIdx].channels[prevChannelIdx]
+-                        groups[prevGroupIdx].channels[prevChannelIdx] = prevChannel.mergedWith(channel, subSourceName)
++                        groups[prevGroupIdx].channels[prevChannelIdx] = prevChannel.mergedWith(prepared)
+                     }
+                 }
+             }
+         }
+ 
+         return ChannelGroupList(
+-            groups.map { group ->
++            groups.filter { it.channels.isNotEmpty() }.map { group ->
+                 ChannelGroup(
+                     name = group.name,
+                     channelList = ChannelList(group.channels),
++                    // All options travel with each line, never leak between merged groups.
++                    config = emptyMap(),
+                 )
+             }
+         )
+@@ -76,32 +88,15 @@ object AggregatedChannelMerger {
+     /**
+      * 追加另一来源同名频道的线路，并补齐本频道缺失的元数据
+      */
+-    private fun Channel.mergedWith(other: Channel, otherSubSourceName: String?): Channel {
+-        val existingUrls = lineList.mapTo(HashSet()) { it.url }
+-        val appendedLines = other.lineList.filter { it.url !in existingUrls }
+-            .map { it.withSubSourceName(otherSubSourceName) }
+-
++    private fun Channel.mergedWith(other: Channel): Channel {
+         return copy(
+-            lineList = ChannelLineList(lineList + appendedLines),
++            lineList = ChannelLineList((lineList + other.lineList).distinctBy(ChannelMergeIdentity::lineIdentity)),
+             logo = logo?.takeIf { it.isNotBlank() } ?: other.logo,
+             epgName = epgName.takeIf { it.isNotBlank() } ?: other.epgName,
+             epgID = epgID.takeIf { it.isNotBlank() } ?: other.epgID,
+         )
+     }
+ 
+-    private fun ChannelGroupList.withSubSourceName(name: String?): ChannelGroupList {
+-        if (name == null) return this
+-        return ChannelGroupList(map { group ->
+-            group.copy(channelList = ChannelList(group.channelList.map { it.withSubSourceName(name) }))
+-        })
+-    }
+-
+-    /** 只换线路、不重算频道 hash（copy 沿用原值），频道身份与合并前一致 */
+-    private fun Channel.withSubSourceName(name: String?): Channel {
+-        if (name == null) return this
+-        return copy(lineList = ChannelLineList(lineList.map { it.withSubSourceName(name) }))
+-    }
+-
+     private fun ChannelLine.withSubSourceName(name: String?): ChannelLine =
+         if (name == null) this else copy(subSourceName = name)
+ 
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelMergeIdentity.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelMergeIdentity.kt
+new file mode 100644
+index 0000000..6331d67
+--- /dev/null
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelMergeIdentity.kt
+@@ -0,0 +1,71 @@
++package com.github.mytv.core.data.repositories.iptv
++
++import java.text.Normalizer
++import java.util.Locale
++import com.github.mytv.core.data.entities.channel.ChannelLine
++
++/** Conservative channel identity: only remove technical quality suffixes, never programme/region qualifiers. */
++object ChannelMergeIdentity {
++    private val quality = Regex(
++        """(?i)(?:[\s_\-·/]*(?:\((?:超高清|高清|极清|極清|超清|标清|標清|蓝光|藍光|原画|原畫|[48]K|[FU]?HD|SD|UHD|(?:2160|1080|720|576|480)[PI]|(?:25|30|50|60)FPS)\)|\[(?:超高清|高清|极清|極清|超清|标清|標清|蓝光|藍光|原画|原畫|[48]K|[FU]?HD|SD|UHD|(?:2160|1080|720|576|480)[PI]|(?:25|30|50|60)FPS)\]|超高清|高清|极清|極清|超清|标清|標清|蓝光|藍光|原画|原畫|(?:2160|1080|720|576|480)[PI]|(?:25|30|50|60)FPS|[48]K|(?<=[\p{IsHan}\d\s_\-·/+])(?:FHD|UHD|HD|SD)))$"""
++    )
++    private val dedicatedUhd = Regex("""(?i)^CCTV[\s-]*([48])K$""")
++    private val cctv = Regex("""(?i)^CCTV[\s_-]*(0?[1-9]|1[0-7])([+P])?(?:[\s_-]*(綜合|综合|財經|财经|綜藝|综艺|中文國際|中文国际|国际|國際|體育賽事|体育赛事|體育|体育|電影|电影|國防軍事|国防军事|電視劇|电视剧|紀錄|纪录|科教|戲曲|戏曲|社會與法|社会与法|新聞|新闻|少兒|少儿|音樂|音乐|奧林匹克|奥林匹克|農業農村|农业农村))?$""")
++    private val cctvGenres = listOf(
++        "", "综合", "财经", "综艺", "中文国际", "体育", "电影", "国防军事",
++        "电视剧", "纪录", "科教", "戏曲", "社会与法", "新闻", "少儿", "音乐",
++        "奥林匹克", "农业农村",
++    )
++    private val centralNumbers = listOf("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二", "十三", "十四", "十五", "十六", "十七")
++
++    private fun simplify(value: String) = value
++        .replace("綜", "综").replace("財", "财").replace("藝", "艺")
++        .replace("國", "国").replace("際", "际").replace("體", "体")
++        .replace("賽", "赛").replace("電", "电").replace("視", "视")
++        .replace("軍", "军").replace("劇", "剧").replace("紀", "纪")
++        .replace("錄", "录").replace("戲", "戏").replace("會", "会")
++        .replace("與", "与").replace("聞", "闻").replace("兒", "儿")
++        .replace("樂", "乐").replace("奧", "奥").replace("農", "农")
++        .replace("衛", "卫").replace("臺", "台")
++
++    private fun stripQuality(original: String): String {
++        var current = Normalizer.normalize(original, Normalizer.Form.NFKC).trim()
++        // CCTV 4K / 8K are actual channels, not quality variants of CCTV-4 / CCTV-8.
++        while (dedicatedUhd.matchEntire(current) == null) {
++            val next = quality.replace(current, "").trim()
++            if (next.isBlank() || next == current) break
++            current = next
++        }
++        return simplify(current)
++    }
++
++    fun canonical(name: String): String {
++        val base = stripQuality(name)
++        dedicatedUhd.matchEntire(base)?.let { return "CCTV" + it.groupValues[1] + "K" }
++        cctv.matchEntire(base)?.let {
++            val number = it.groupValues[1].toInt()
++            val plus = it.groupValues[2].isNotEmpty()
++            val genre = it.groupValues[3]
++            // Only merge recognised official genres for each number; keep regional/time-shift names apart.
++            val valid = if (plus) number == 5 && genre in listOf("", "体育赛事")
++                else genre.isEmpty() || genre == cctvGenres[number] || (number == 4 && genre == "国际")
++            if (valid) return "CCTV" + number + if (plus) "+" else ""
++        }
++        val central = Regex("""^(?:中央|央视)([一二三四五六七八九十]+)套(?:[\s_-]*(.*))?$""").matchEntire(base)
++        if (central != null) {
++            val number = centralNumbers.indexOf(central.groupValues[1]) + 1
++            val genre = central.groupValues[2]
++            if (number > 0 && (genre.isEmpty() || genre == cctvGenres[number])) return "CCTV$number"
++        }
++        return base
++    }
++
++    fun key(name: String): String = canonical(name).lowercase(Locale.ROOT)
++
++    /** Dedup exact playback configurations, not mere URLs (headers, proxy, DRM, etc. may differ). */
++    fun lineIdentity(line: ChannelLine): Triple<ChannelLine, Long?, Int?> = Triple(
++        line.copy(url = line.url.substringBefore('$'), name = null, subSourceName = null, proceedUrl = null),
++        line.ijkAnalyzeDurationUs,
++        line.exoStartBufferMs,
++    )
++}
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt
+new file mode 100644
+index 0000000..c4ba16c
+--- /dev/null
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt
+@@ -0,0 +1,47 @@
++package com.github.mytv.core.data.repositories.iptv
++
++/** Ranking uses measured stable playback, not marketing names. */
++object LiveLineRanking {
++    const val FAILURE_COOLDOWN_MS = 10 * 60 * 1000L
++    const val SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1000L
++
++    data class Sample(
++        val stableAt: Long = 0,
++        val height: Int = 0,
++        val startupMs: Long = 0,
++        val failedAt: Long = 0,
++    )
++
++    fun score(sample: Sample?, now: Long): Long {
++        if (sample == null) return 0
++        if (sample.failedAt > 0 && sample.failedAt >= sample.stableAt &&
++            now - sample.failedAt in 0 until FAILURE_COOLDOWN_MS
++        ) return -100_000
++        if (sample.stableAt <= 0 || now - sample.stableAt !in 0 until SUCCESS_TTL_MS ||
++            sample.failedAt >= sample.stableAt
++        ) return 0
++
++        // Stability first. Among verified stable lines, actual resolution then readiness latency.
++        val resolution = when {
++            sample.height >= 2160 -> 4000
++            sample.height >= 1080 -> 3000
++            sample.height >= 720 -> 2000
++            sample.height > 0 -> 1000
++            else -> 0
++        }
++        val startup = sample.startupMs.coerceIn(0L, 15_000L)
++        return 20_000L + resolution - startup / 15
++    }
++
++    fun rank(
++        count: Int,
++        now: Long,
++        sampleAt: (Int) -> Sample?,
++        enabled: (Int) -> Boolean,
++        hintedHeight: (Int) -> Int = { 0 },
++    ): List<Int> = (0 until count).filter(enabled).sortedWith(
++        compareByDescending<Int> { score(sampleAt(it), now) }
++            .thenByDescending { hintedHeight(it) }
++            .thenBy { it }
++    )
++}
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt
+new file mode 100644
+index 0000000..440ca68
+--- /dev/null
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt
+@@ -0,0 +1,90 @@
++package com.github.mytv.core.data.repositories.iptv
++
++import com.github.mytv.core.data.entities.channel.Channel
++import com.github.mytv.core.data.entities.channel.ChannelGroup
++import com.github.mytv.core.data.entities.channel.ChannelGroupList
++import com.github.mytv.core.data.entities.channel.ChannelLine
++import com.github.mytv.core.data.entities.channel.ChannelLineList
++import com.github.mytv.core.data.entities.channel.ChannelList
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotEquals
++import org.junit.Test
++
++class SmartLiveAggregationTest {
++    private fun source(vararg channel: Channel) =
++        ChannelGroupList(listOf(ChannelGroup("直播", ChannelList(channel.toList()))))
++    private fun c(name: String, url: String, referer: String? = null) =
++        Channel(name = name, lineList = ChannelLineList(listOf(ChannelLine(url = url, httpReferrer = referer))))
++
++    @Test fun qualityVariantsMergeButSportFeedsStaySeparate() {
++        val names = listOf("CCTV1", "CCTV-1 综合", "CCTV1 极清", "CCTV1 1080p", "中央一套", "ＣＣＴＶ１（高清）")
++        val first = source(*names.mapIndexed { i, name -> c(name, "https://example.test/$i") }.toTypedArray())
++        val second = source(c("CCTV5 HD", "https://example.test/5hd"),
++            c("CCTV5+体育赛事 1080P", "https://example.test/5plus"),
++            c("CCTV 4K", "https://example.test/4k"), c("CCTV4 HD", "https://example.test/4hd"))
++        val combined = AggregatedChannelMerger.merge(listOf(first, second), listOf("A", "B")).single().channelList
++        assertEquals(listOf("CCTV1", "CCTV5", "CCTV5+", "CCTV4K", "CCTV4"), combined.map { it.name })
++        assertEquals(6, combined.first().lineList.size)
++        assertEquals(names, combined.first().lineList.map { it.name })
++    }
++
++    @Test fun oneSurvivingSourceAlsoDeduplicates() {
++        val merged = AggregatedChannelMerger.merge(
++            listOf(ChannelGroupList(), source(c("CCTV1 HD", "https://a.test/1"), c("CCTV1 1080P", "https://b.test/1"))),
++            listOf("offline", "online")
++        ).single().channelList.single()
++        assertEquals("CCTV1", merged.name)
++        assertEquals(listOf("online", "online"), merged.lineList.map { it.subSourceName })
++    }
++
++    @Test fun exactUrlWithDifferentHeadersIsNotADuplicate() {
++        val a = source(c("CCTV1", "https://a.test/live", "https://ref-a.test"))
++        val b = source(c("CCTV1 高清", "https://a.test/live", "https://ref-b.test"))
++        val duplicate = source(c("CCTV1 1080P", "https://a.test/live", "https://ref-b.test"))
++        val merged = AggregatedChannelMerger.merge(listOf(a, b, duplicate)).single().channelList.single()
++        assertEquals(2, merged.lineList.size)
++        assertEquals(listOf("https://ref-a.test", "https://ref-b.test"), merged.lineList.map { it.httpReferrer })
++    }
++
++    @Test fun distinctGroupOptionsTravelWithEachLine() {
++        val a = ChannelGroupList(listOf(ChannelGroup("甲", ChannelList(listOf(c("CCTV1", "https://a.test/live"))),
++            config = mapOf("DE" to "1"))))
++        val b = ChannelGroupList(listOf(ChannelGroup("乙", ChannelList(listOf(c("CCTV1", "https://a.test/live"))),
++            config = mapOf("DE" to "2"))))
++        val merged = AggregatedChannelMerger.merge(listOf(a, b)).single().channelList.single()
++        assertEquals(2, merged.lineList.size)
++        assertEquals(listOf("1", "2"), merged.lineList.map { it.aggregateGroupConfig?.get("DE") })
++    }
++
++    @Test fun regionalAndTimeshiftSuffixesAreNotQualitySuffixes() {
++        assertNotEquals(ChannelMergeIdentity.key("CCTV4"), ChannelMergeIdentity.key("CCTV4 欧洲"))
++        assertNotEquals(ChannelMergeIdentity.key("CCTV1"), ChannelMergeIdentity.key("CCTV1+1"))
++        assertNotEquals(ChannelMergeIdentity.key("CCTV5"), ChannelMergeIdentity.key("CCTV5+HD"))
++        assertEquals("CCTV5+", ChannelMergeIdentity.canonical("CCTV5+HD"))
++        assertEquals("湖南卫视", ChannelMergeIdentity.canonical("湖南衛視-1080P"))
++        assertEquals("CCTV4K", ChannelMergeIdentity.canonical("CCTV-4K"))
++    }
++
++    @Test fun verifiedStableQualityOutranksUnverifiedAndRecentFailures() {
++        val now = 1_000_000L
++        val samples = listOf(
++            LiveLineRanking.Sample(failedAt = now - 100),
++            null,
++            LiveLineRanking.Sample(stableAt = now - 200, height = 720, startupMs = 300),
++            LiveLineRanking.Sample(stableAt = now - 200, height = 1080, startupMs = 500),
++        )
++        val ranked = LiveLineRanking.rank(samples.size, now, { samples[it] }, { true }, { 2160 })
++        assertEquals(listOf(3, 2, 1, 0), ranked)
++        val allowed = LiveLineRanking.rank(samples.size, now, { samples[it] }, { it != 3 && it != 2 })
++        assertEquals(listOf(1, 0), allowed)
++        val afterCooldown = now + LiveLineRanking.FAILURE_COOLDOWN_MS
++        assertEquals(0L, LiveLineRanking.score(samples[0], afterCooldown))
++    }
++
++    @Test fun equalQualityUsesMeasuredStartupSpeed() {
++        val now = 2_000_000L
++        val slow = LiveLineRanking.Sample(now - 100, 1080, 4000)
++        val fast = LiveLineRanking.Sample(now - 100, 1080, 350)
++        assertEquals(listOf(1, 0), LiveLineRanking.rank(2, now, { listOf(slow, fast)[it] }, { true }))
++    }
++}
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
+index ca45efe..c765688 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
+@@ -1,5 +1,6 @@
+ package com.github.mytv.android.ui.screensold.main.components
+ 
++import android.os.SystemClock
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+@@ -51,6 +52,7 @@ import com.github.mytv.android.ui.utils.FusionCalibrationRequest
+ import com.github.mytv.android.ui.utils.FusionListOps
+ import com.github.mytv.android.ui.utils.FusionNavigation
+ import com.github.mytv.android.ui.utils.IptvSourceLoader
++import com.github.mytv.android.ui.utils.SmartLiveLineHistory
+ import com.github.mytv.android.ui.material.Snackbar
+ import com.github.mytv.android.ui.screen.settings.SettingsViewModel
+ import com.github.mytv.android.ui.screen.settings.settingsVM
+@@ -77,6 +79,9 @@ internal fun resolveAvailableLineIdx(
+     playableHostList: Set<String>,
+     disabledUrlList: Set<String>,
+ ): Int {
++    if (SmartLiveLineHistory.isAggregated(lineList)) {
++        return SmartLiveLineHistory.rank(lineList, disabledUrlList).firstOrNull() ?: -1
++    }
+     val urlIdx = lineList.indexOfFirst { line ->
+         line.url !in disabledUrlList && line.url in playableUrlList
+     }
+@@ -254,6 +259,73 @@ class MainContentState(
+ 
+     private var lastProcessedLine: ChannelLine? = null
+ 
++    // Automatic failover uses the same channel, never reorders the UI line indices.
++    private val smartTriedLines = mutableSetOf<Int>()
++    private var smartAttempt = 0L
++    private var smartReadyMs: Long? = null
++    private var smartStartedAt = 0L
++    private var smartStableJob: Job? = null
++    private var smartBufferJob: Job? = null
++
++    private fun smartLiveActive(): Boolean =
++        _currentPlaybackEpgProgramme == null && _externalChannel == null &&
++            fusionSession == null && SmartLiveLineHistory.isAggregated(_currentChannel.lineList)
++
++    private fun cancelSmartJobs() {
++        smartStableJob?.cancel()
++        smartStableJob = null
++        smartBufferJob?.cancel()
++        smartBufferJob = null
++    }
++
++    private fun scheduleSmartStable() {
++        if (!smartLiveActive() || videoPlayerState.isPlaybackSuspended) return
++        val startup = smartReadyMs ?: return
++        val player = videoPlayerState
++        val attempt = smartAttempt
++        val line = currentChannelLine
++        smartStableJob?.cancel()
++        smartStableJob = coroutineScope.launch {
++            // A start event alone isn't enough: require sustained, uninterrupted actual playback.
++            repeat(15) {
++                delay(1000)
++                if (attempt != smartAttempt || player !== videoPlayerState ||
++                    !smartLiveActive() || player.isPlaybackSuspended ||
++                    player.isBuffering || !player.isPlaying || player.error != null
++                ) return@launch
++            }
++            val height = player.observedVideoHeight.takeIf { it > 0 } ?: player.metadata.video?.height ?: 0
++            SmartLiveLineHistory.stable(line, height, startup)
++        }
++    }
++
++    /**
++     * An error / playback stall / sustained buffering on aggregated live channels.
++     * Visit each candidate at most once per automatic failover chain. A user action resets the chain.
++     */
++    private fun handleSmartFailure(): Boolean {
++        if (!smartLiveActive()) return false
++        if (videoPlayerState.isPlaybackSuspended) return true
++        cancelSmartJobs()
++        smartReadyMs = null
++        if (!smartTriedLines.add(_currentChannelLineIdx)) return true
++        SmartLiveLineHistory.failed(currentChannelLine)
++        val next = SmartLiveLineHistory.rank(
++            _currentChannel.lineList,
++            settingsViewModel.iptvChannelLineDisabledUrlList,
++            smartTriedLines,
++        ).firstOrNull()
++        if (next != null) {
++            changeCurrentChannel(_currentChannel, next, persistFusionLine = false, smartFailover = true)
++        } else {
++            log.w("聚合频道可用线路本轮已全部尝试：${_currentChannel.name}")
++            // Report the terminal state without scheduling another retry; the tried set prevents recursion.
++            if (videoPlayerState.error == null) videoPlayerState.triggerError("LIVE_LINES_EXHAUSTED")
++        }
++        return true
++    }
++
++
+     /** 停滞自动重载计数与时间戳（见 [INTERRUPT_RELOAD_WINDOW_MS] / [MAX_INTERRUPT_RELOADS]） */
+     private var interruptReloadAttempts = 0
+     private var lastInterruptReloadAtMs = 0L
+@@ -451,12 +523,23 @@ class MainContentState(
+         }
+ 
+     private fun registerPlayerListeners() {
++        val registeredPlayer = videoPlayerState
+         videoPlayerState.onInited{ state->
+             lastProcessedLine?.let {
+                 state.prepare(it, isReplay = _currentPlaybackEpgProgramme != null, replayWindowMs = _replayWindowMs)
+             }
+         }
+         videoPlayerState.onReady {
++            if (registeredPlayer !== videoPlayerState) return@onReady
++            if (smartLiveActive()) {
++                if (smartReadyMs == null) smartReadyMs =
++                    (SystemClock.elapsedRealtime() - smartStartedAt).coerceAtLeast(0L)
++                if (!videoPlayerState.isBuffering) {
++                    smartBufferJob?.cancel()
++                    smartBufferJob = null
++                    scheduleSmartStable()
++                }
++            }
+             // 离开融合频道（或融合频道已删除）：新线路就绪才取消画面一路的静音，免得旧台原声先冒出来
+             if (fusionSession == null) videoPlayerState.fusionMuted = false
+             settingsViewModel.iptvChannelLinePlayableUrlList += currentChannelLine.url
+@@ -467,7 +550,8 @@ class MainContentState(
+         }
+ 
+         videoPlayerState.onError {
+-            if (_currentPlaybackEpgProgramme != null) return@onError
++            if (registeredPlayer !== videoPlayerState || _currentPlaybackEpgProgramme != null) return@onError
++            if (handleSmartFailure()) return@onError
+ 
+             settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
+             settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
+@@ -489,7 +573,8 @@ class MainContentState(
+         }
+ 
+         videoPlayerState.onInterrupt {
+-            if (_isPlaybackEndedOptionScreenVisible) return@onInterrupt
++            if (registeredPlayer !== videoPlayerState || _isPlaybackEndedOptionScreenVisible) return@onInterrupt
++            if (SmartLiveLineHistory.isAggregated(_currentChannel.lineList) && handleSmartFailure()) return@onInterrupt
+             val now = System.currentTimeMillis()
+             if (now - lastInterruptReloadAtMs > INTERRUPT_RELOAD_WINDOW_MS) {
+                 interruptReloadAttempts = 0
+@@ -521,6 +606,25 @@ class MainContentState(
+         }
+ 
+         videoPlayerState.onIsBuffering { isBuffering ->
++            if (registeredPlayer !== videoPlayerState) return@onIsBuffering
++            if (smartLiveActive()) {
++                if (isBuffering) {
++                    smartStableJob?.cancel()
++                    smartBufferJob?.cancel()
++                    val attempt = smartAttempt
++                    smartBufferJob = coroutineScope.launch {
++                        delay(12_000L)
++                        if (attempt == smartAttempt && registeredPlayer === videoPlayerState &&
++                            smartLiveActive() && !registeredPlayer.isPlaybackSuspended &&
++                            registeredPlayer.isBuffering
++                        ) handleSmartFailure()
++                    }
++                } else {
++                    smartBufferJob?.cancel()
++                    smartBufferJob = null
++                    scheduleSmartStable()
++                }
++            }
+             if (isBuffering) {
+                 _isTempChannelScreenVisible = true
+             } else {
+@@ -865,6 +969,8 @@ class MainContentState(
+         isReplacePlaybackEpgProgramme: Boolean = true,
+         /** 融合频道：把这次指定的线路写回融合频道的画面一路（自动换线、重载、恢复上次播放时不写） */
+         persistFusionLine: Boolean = true,
++        /** Internal bounded automatic failover: preserve the set of already attempted line indices. */
++        smartFailover: Boolean = false,
+     ) {
+         val isFusion = FusionListOps.fusionIdOf(channel) != null
+         if (isFusion && playbackEpgProgramme != null) {
+@@ -885,6 +991,11 @@ class MainContentState(
+             }
+             return
+         }
++        cancelSmartJobs()
++        if (!smartFailover || channel != _currentChannel) smartTriedLines.clear()
++        smartAttempt++
++        smartReadyMs = null
++        smartStartedAt = SystemClock.elapsedRealtime()
+         // 校准页开着时换到了别的台（预约到点、语音换台等）：这次校准作废
+         fusionCalibration?.let { calibration ->
+             if (FusionListOps.fusionIdOf(channel) != calibration.fusion.id) closeFusionCalibration()
+@@ -917,7 +1028,9 @@ class MainContentState(
+         }
+ 
+         if (!transientPlayback) settingsViewModel.iptvChannelLastPlayLineIdx = realLineIdx
+-        if (channel == _currentChannel && realLineIdx != _currentChannelLineIdx) {
++        if (!smartFailover && channel == _currentChannel && realLineIdx != _currentChannelLineIdx &&
++            !SmartLiveLineHistory.isAggregated(channel.lineList)
++        ) {
+             settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
+             settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
+         }
+@@ -1235,6 +1348,7 @@ class MainContentState(
+ 
+     /** 播放页销毁（MainContentState 被丢弃）：释放声音一路，连同复用的 Media3 播放器 */
+     fun releaseFusionPlayers() {
++        cancelSmartJobs()
+         releaseFusion()
+         fusionAudioPlayerPool.release()
+     }
+@@ -1395,6 +1509,7 @@ class MainContentState(
+      */
+     private fun currentChannelGroupConfig(): Map<String, String> {
+         if (!Configs.iptvChannelGroupConfigEnable) return emptyMap()
++        currentChannelLine.aggregateGroupConfig?.let { return it }
+ 
+         return runCatching {
+             val channelGroupList = channelGroupListProvider()
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
+index 032c1d1..aa97ce7 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
+@@ -219,6 +219,10 @@ class VideoPlayerState(
+     /** 实测实时帧率；声明帧率缺失时回退用，未起播时为 null */
+     var realtimeFrameRate by mutableStateOf<Float?>(null)
+ 
++    /** Resolution reported by the current core, reset at the start of every new target. */
++    internal var observedVideoHeight = 0
++        private set
++
+     /** 领先字幕实际领先量（毫秒）；未走领先识别时为 null */
+     var asrAheadLeadMs by mutableStateOf<Long?>(null)
+ 
+@@ -235,6 +239,7 @@ class VideoPlayerState(
+ 
+     fun prepare(line: ChannelLine, isReplay: Boolean = false, replayWindowMs: Long = 0L) {
+         latestPlaybackRequest = PlaybackRequest(line, isReplay, replayWindowMs)
++        observedVideoHeight = 0
+         val wasSuspended = isPlaybackSuspended
+         userPaused = false
+         if (!foregroundPlaybackAllowed) {
+@@ -586,6 +591,7 @@ class VideoPlayerState(
+             if (width > 0 && height > 0) {
+                 videoWidth = width
+                 videoHeight = height
++                observedVideoHeight = height
+                 aspectRatio = width.toFloat() / height
+                 cachedEnhancementView?.setVideoSize(width, height)
+             }
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
+index 1c0ed93..34bf78e 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
+@@ -7,6 +7,7 @@ import com.github.mytv.core.data.entities.channel.ChannelLineList
+ import com.github.mytv.core.data.entities.channel.ChannelList
+ import com.github.mytv.core.data.entities.epg.EpgList
+ import com.github.mytv.core.data.entities.epg.EpgList.Companion.match
++import com.github.mytv.core.data.repositories.iptv.ChannelMergeIdentity
+ import com.github.mytv.core.data.utils.ChannelUtil
+ 
+ object IptvChannelProcessor {
+@@ -31,10 +32,10 @@ object IptvChannelProcessor {
+                                         .asSequence()
+                                         .flatMap { channel ->
+                                             channel.lineList.asSequence().map { line ->
+-                                                line.copy(name = channel.name)
++                                                line.copy(name = line.name ?: channel.name)
+                                             }
+                                         }
+-                                        .distinctBy { it.url }
++                                        .distinctBy(ChannelMergeIdentity::lineIdentity)
+                                         .toList()
+ 
+                                     firstChannel.copy(
+@@ -58,7 +59,7 @@ object IptvChannelProcessor {
+                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
+                             channel.copy(
+                                 lineList = ChannelLineList(
+-                                    (channel.lineList + hybridLines).distinctBy { it.url }
++                                    (channel.lineList + hybridLines).distinctBy(ChannelMergeIdentity::lineIdentity)
+                                 )
+                             )
+                         }))
+@@ -70,7 +71,7 @@ object IptvChannelProcessor {
+                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
+                             channel.copy(
+                                 lineList = ChannelLineList(
+-                                    (hybridLines + channel.lineList).distinctBy { it.url }
++                                    (hybridLines + channel.lineList).distinctBy(ChannelMergeIdentity::lineIdentity)
+                                 )
+                             )
+                         }))
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
+index a5db038..81b1cac 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
+@@ -8,6 +8,8 @@ import kotlinx.coroutines.awaitAll
+ import kotlinx.coroutines.currentCoroutineContext
+ import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.withContext
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
+ import com.github.mytv.core.data.entities.channel.Channel
+ import com.github.mytv.core.data.entities.channel.ChannelGroupList
+ import com.github.mytv.core.data.entities.channel.ChannelLineList
+@@ -91,16 +93,19 @@ object IptvSourceLoader {
+ 
+         val subSources = resolveAggregateSubSources(source)
+         if (subSources.isEmpty()) throw IllegalStateException("聚合配置未包含可用的订阅源")
++        val permits = Semaphore(4)
+         val results = subSources.map { subSource ->
+             async {
+-                try {
+-                    Result.success(IptvRepository(subSource, ioDispatcher).getChannelGroupList(cacheTime)
+-                        .withInheritedProxy(subSource.httpProxy))
+-                } catch (ex: CancellationException) {
+-                    throw ex
+-                } catch (ex: Exception) {
+-                    log.w("聚合配置（${source.name}）加载子源（${subSource.name}）失败，跳过", ex)
+-                    Result.failure<ChannelGroupList>(ex)
++                permits.withPermit {
++                    try {
++                        Result.success(IptvRepository(subSource, ioDispatcher).getChannelGroupList(cacheTime)
++                            .withInheritedProxy(subSource.httpProxy))
++                    } catch (ex: CancellationException) {
++                        throw ex
++                    } catch (ex: Exception) {
++                        log.w("聚合配置（${source.name}）加载子源（${subSource.name}）失败，跳过", ex)
++                        Result.failure<ChannelGroupList>(ex)
++                    }
+                 }
+             }
+         }.awaitAll()
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
+new file mode 100644
+index 0000000..a85960d
+--- /dev/null
++++ b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
+@@ -0,0 +1,84 @@
++package com.github.mytv.android.ui.utils
++
++import android.content.Context
++import com.github.mytv.core.data.entities.channel.ChannelLine
++import com.github.mytv.core.data.repositories.iptv.ChannelMergeIdentity
++import com.github.mytv.core.data.repositories.iptv.LiveLineRanking
++import com.github.mytv.core.data.utils.Globals
++import java.security.MessageDigest
++
++/** A bounded, device-local history. Store a digest rather than stream credentials or URLs. */
++internal object SmartLiveLineHistory {
++    private const val MAX_ENTRIES = 1500
++    private val prefs by lazy { Globals.context.getSharedPreferences("smart_live_line_history_v1", Context.MODE_PRIVATE) }
++
++    fun isAggregated(lines: List<ChannelLine>) =
++        lines.size > 1 && lines.any { it.subSourceName != null } && lines.none { it.fusionId != null }
++
++    private fun id(line: ChannelLine): String {
++        val normalized = ChannelMergeIdentity.lineIdentity(line).first
++        val json = Globals.json.encodeToString(ChannelLine.serializer(), normalized.copy(
++            hosts = normalized.hosts.toSortedMap(),
++            aggregateGroupConfig = normalized.aggregateGroupConfig?.toSortedMap(),
++        ))
++        return MessageDigest.getInstance("SHA-256").digest(json.toByteArray(Charsets.UTF_8))
++            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
++    }
++
++    private fun read(key: String): LiveLineRanking.Sample? {
++        val fields = prefs.getString(key, null)?.split('|') ?: return null
++        if (fields.size != 4) return null
++        return LiveLineRanking.Sample(
++            stableAt = fields[0].toLongOrNull() ?: return null,
++            height = fields[1].toIntOrNull() ?: return null,
++            startupMs = fields[2].toLongOrNull() ?: return null,
++            failedAt = fields[3].toLongOrNull() ?: return null,
++        )
++    }
++
++    private fun write(key: String, sample: LiveLineRanking.Sample) {
++        val editor = prefs.edit()
++        editor.putString(key, listOf(sample.stableAt, sample.height, sample.startupMs, sample.failedAt).joinToString("|"))
++        val all = prefs.all
++        if (all.size >= MAX_ENTRIES && key !in all) {
++            all.entries.sortedBy { entry ->
++                val value = entry.value as? String
++                val fields = value?.split('|').orEmpty()
++                maxOf(fields.getOrNull(0)?.toLongOrNull() ?: 0, fields.getOrNull(3)?.toLongOrNull() ?: 0)
++            }.take(all.size - MAX_ENTRIES + 1).forEach { editor.remove(it.key) }
++        }
++        editor.apply()
++    }
++
++    fun stable(line: ChannelLine, height: Int, startupMs: Long) = runCatching {
++        val key = id(line)
++        write(key, LiveLineRanking.Sample(System.currentTimeMillis(), height.coerceAtLeast(0), startupMs, 0))
++    }
++
++    fun failed(line: ChannelLine) = runCatching {
++        val key = id(line)
++        write(key, (read(key) ?: LiveLineRanking.Sample()).copy(failedAt = System.currentTimeMillis()))
++    }
++
++    // Cold-start hints are only tie breakers for lines without actual playback evidence.
++    private fun hint(line: ChannelLine): Int {
++        val name = line.name.orEmpty().uppercase()
++        return when {
++            Regex("""(?:2160P|4K|UHD|超高清)""").containsMatchIn(name) -> 2160
++            Regex("""(?:1080[PI]|FHD|极清|極清|超清)""").containsMatchIn(name) -> 1080
++            Regex("""(?:720[PI]|HD|高清)""").containsMatchIn(name) -> 720
++            else -> 0
++        }
++    }
++
++    fun rank(lines: List<ChannelLine>, disabled: Set<String>, excluded: Set<Int> = emptySet()): List<Int> {
++        val samples = lines.map { line -> runCatching { read(id(line)) }.getOrNull() }
++        return LiveLineRanking.rank(
++            count = lines.size,
++            now = System.currentTimeMillis(),
++            sampleAt = { samples[it] },
++            enabled = { it !in excluded && lines[it].url !in disabled },
++            hintedHeight = { if (samples[it] == null) hint(lines[it]) else 0 },
++        )
++    }
++}
