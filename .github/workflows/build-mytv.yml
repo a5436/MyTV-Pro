@@ -59,7 +59,18 @@ jobs:
       - name: Run tests and compile APKs
         working-directory: upstream
         run: |
-          bash ./gradlew --no-daemon --no-parallel --max-workers=2 :core:data:testDebugUnitTest :tv:assembleOriginalDebug --stacktrace
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if bash ./gradlew --no-daemon --no-parallel --max-workers=2 :core:data:testDebugUnitTest :tv:assembleOriginalDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]] && grep -q 'status code 429' "$RUNNER_TEMP/gradle-build.log"; then
+              echo "Maven rate limited; waiting before retry $attempt"
+              sleep "$((attempt * 60))"
+            else
+              exit 1
+            fi
+          done
       - name: Collect APKs and checksums
         run: |
           mkdir -p dist
