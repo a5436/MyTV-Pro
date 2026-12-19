@@ -47,17 +47,7 @@ jobs:
         with:
           packages: ''
       - name: Install Android SDK platform
-        run: |
-          sdkmanager --list --channel=3 > "$RUNNER_TEMP/sdk-packages.txt"
-          grep -E 'platforms;android-(37|CinnamonBun)|build-tools;37' "$RUNNER_TEMP/sdk-packages.txt" || true
-          if grep -Eq '^[[:space:]]*platforms;android-37[[:space:]]*\|' "$RUNNER_TEMP/sdk-packages.txt"; then
-            sdkmanager --install --channel=3 'platforms;android-37'
-          elif grep -Eq '^[[:space:]]*platforms;android-CinnamonBun[[:space:]]*\|' "$RUNNER_TEMP/sdk-packages.txt"; then
-            sdkmanager --install --channel=3 'platforms;android-CinnamonBun'
-          else
-            echo 'API 37 is unavailable from the configured Android SDK repository.' >&2
-            exit 1
-          fi
+        run: sdkmanager --install --channel=3 'platforms;android-37.0' 'build-tools;37.0.0'
       - name: Create temporary test signing key
         run: |
           keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass android -keypass android -alias androiddebugkey -dname 'CN=MyTV-Pro Test' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
