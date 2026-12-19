@@ -37,11 +37,64 @@ jobs:
         run: |
           git apply --check ../mytv-smart-live.patch
           git apply ../mytv-smart-live.patch
+      - name: Prefer Maven Central mirror for all included builds
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+          # The pinned Media3 composite builds declare their own repositories.
+          for filename in (
+              "settings.gradle.kts",
+              "media/settings.gradle.kts",
+              "media/build-logic-settings/build.gradle.kts",
+              "media/build-logic/build.gradle.kts",
+          ):
+              path = Path(filename)
+              original = path.read_text(encoding="utf-8")
+              updated, count = re.subn(r"(?m)^([ \t]*)mavenCentral\(\)[ \t]*$", lambda m: m[1] + mirror + "\n" + m[0], original)
+              if not count:
+                  raise SystemExit(f"Maven Central declaration not found: {filename}")
+              path.write_text(updated, encoding="utf-8")
+              print(f"Configured mirror in {filename}: {count} repository blocks")
+
+          # These two included builds otherwise default to only the plugin portal,
+          # whose transitive Maven Central downloads were returning HTTP 429.
+          for filename in (
+              "media/build-logic-settings/settings.gradle.kts",
+              "media/build-logic/settings.gradle.kts",
+          ):
+              path = Path(filename)
+              original = path.read_text(encoding="utf-8")
+              if "pluginManagement {" in original:
+                  raise SystemExit(f"Unexpected existing plugin management block: {filename}")
+              block = (
+                  "pluginManagement {\n"
+                  "  repositories {\n"
+                  "    google()\n"
+                  f"    {mirror}\n"
+                  "    gradlePluginPortal()\n"
+                  "    mavenCentral()\n"
+                  "  }\n"
+                  "}\n\n"
+              )
+              updated, count = re.subn(r"(?m)^rootProject\.name", lambda m: block + m[0], original, count=1)
+              if count != 1:
+                  raise SystemExit(f"Cannot locate settings insertion point: {filename}")
+              path.write_text(updated, encoding="utf-8")
+              print(f"Configured plugin repositories in {filename}")
+          PY
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: temurin
+      - name: Restore Gradle dependency cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
       - name: Set up Android SDK tools
         uses: android-actions/setup-android@v3
         with:
@@ -74,7 +127,7 @@ jobs:
       - name: Collect APKs and checksums
         run: |
           mkdir -p dist
-          find upstream/tv/build/outputs/apk/original/debug -type f -name '*.apk' -exec cp {} dist/ \\;
+          find upstream/tv/build/outputs/apk/original/debug -type f -name '*.apk' -exec cp -t dist/ {} +
           cd dist
           ls -lh *.apk
           sha256sum *.apk > SHA256SUMS.txt
