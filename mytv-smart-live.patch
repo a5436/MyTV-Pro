@@ -791,3 +791,55 @@ index 0000000..a85960d
 +        )
 +    }
 +}
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/network/LatencyProbeTest.kt b/core/data/src/test/java/com/github/mytv/core/data/network/LatencyProbeTest.kt
+--- a/core/data/src/test/java/com/github/mytv/core/data/network/LatencyProbeTest.kt
++++ b/core/data/src/test/java/com/github/mytv/core/data/network/LatencyProbeTest.kt
+@@ -6,6 +6,7 @@
+ import kotlinx.coroutines.runBlocking
+ import okhttp3.Call
+ import okhttp3.Callback
++import okhttp3.OkHttpClient
+ import okhttp3.Protocol
+ import okhttp3.Request
+ import okhttp3.Response
+@@ -76,8 +77,12 @@
+         }
+     }
+ 
+-    private class RecordingCall : Call {
+-        private val request = Request.Builder().url("https://example.invalid/live").build()
++    private class RecordingCall(
++        private val delegate: Call = OkHttpClient().newCall(
++            Request.Builder().url("https://example.invalid/live").build(),
++        ),
++    ) : Call by delegate {
++        private val request = delegate.request()
+         private val timeout = Timeout()
+         private var cancelled = false
+         private var callback: Callback? = null
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/epg/fetcher/XmlEpgFetcherTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/epg/fetcher/XmlEpgFetcherTest.kt
+--- a/core/data/src/test/java/com/github/mytv/core/data/repositories/epg/fetcher/XmlEpgFetcherTest.kt
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/epg/fetcher/XmlEpgFetcherTest.kt
+@@ -4,8 +4,7 @@
+ import kotlinx.coroutines.runBlocking
+ import okhttp3.MediaType.Companion.toMediaTypeOrNull
+ import okhttp3.ResponseBody
+-import okio.buffer
+-import okio.source
++import okhttp3.ResponseBody.Companion.toResponseBody
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+@@ -16,10 +15,8 @@
+ class XmlEpgFetcherTest {
+     private val fetcher = XmlEpgFetcher()
+ 
+-    private fun bodyOf(text: String, contentType: String?): ResponseBody = object : ResponseBody() {
+-        override fun contentType() = contentType?.toMediaTypeOrNull()
+-        override fun source() = text.byteInputStream().source().buffer()
+-    }
++    private fun bodyOf(text: String, contentType: String?): ResponseBody =
++        text.toResponseBody(contentType?.toMediaTypeOrNull())
+ 
+     @Test
+     fun isSupport_xmlAndTextOnly() {
