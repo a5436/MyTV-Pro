@@ -617,49 +617,6 @@ index 032c1d1..aa97ce7 100644
                  aspectRatio = width.toFloat() / height
                  cachedEnhancementView?.setVideoSize(width, height)
              }
-diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
-index 1c0ed93..34bf78e 100644
---- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
-+++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
-@@ -7,6 +7,7 @@ import com.github.mytv.core.data.entities.channel.ChannelLineList
- import com.github.mytv.core.data.entities.channel.ChannelList
- import com.github.mytv.core.data.entities.epg.EpgList
- import com.github.mytv.core.data.entities.epg.EpgList.Companion.match
-+import com.github.mytv.core.data.repositories.iptv.ChannelMergeIdentity
- import com.github.mytv.core.data.utils.ChannelUtil
- 
- object IptvChannelProcessor {
-@@ -31,10 +32,10 @@ object IptvChannelProcessor {
-                                         .asSequence()
-                                         .flatMap { channel ->
-                                             channel.lineList.asSequence().map { line ->
--                                                line.copy(name = channel.name)
-+                                                line.copy(name = line.name ?: channel.name)
-                                             }
-                                         }
--                                        .distinctBy { it.url }
-+                                        .distinctBy(ChannelMergeIdentity::lineIdentity)
-                                         .toList()
- 
-                                     firstChannel.copy(
-@@ -58,7 +59,7 @@ object IptvChannelProcessor {
-                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
-                             channel.copy(
-                                 lineList = ChannelLineList(
--                                    (channel.lineList + hybridLines).distinctBy { it.url }
-+                                    (channel.lineList + hybridLines).distinctBy(ChannelMergeIdentity::lineIdentity)
-                                 )
-                             )
-                         }))
-@@ -70,7 +71,7 @@ object IptvChannelProcessor {
-                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
-                             channel.copy(
-                                 lineList = ChannelLineList(
--                                    (hybridLines + channel.lineList).distinctBy { it.url }
-+                                    (hybridLines + channel.lineList).distinctBy(ChannelMergeIdentity::lineIdentity)
-                                 )
-                             )
-                         }))
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
 index a5db038..81b1cac 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
@@ -1016,3 +973,425 @@ diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv
  
      /** 配置 JSON 里带 `#`、逗号和冒号，必须整行收下，不能被当成频道行或参数拆开 */
      private val coreJson =
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt
+new file mode 100644
+index 0000000..aa14bc8
+--- /dev/null
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt
+@@ -0,0 +1,124 @@
++package com.github.mytv.core.data.repositories.iptv
++
++import com.github.mytv.core.data.entities.channel.Channel
++import com.github.mytv.core.data.entities.channel.ChannelGroup
++import com.github.mytv.core.data.entities.channel.ChannelGroupList
++import com.github.mytv.core.data.entities.channel.ChannelLineList
++import com.github.mytv.core.data.entities.channel.ChannelList
++import java.text.Normalizer
++import java.util.Locale
++
++/** Display-only organization; subscription data and playback settings remain intact. */
++data class ChannelGroupRules(
++    val automatic: Boolean = true,
++    val aliases: String = "",
++    val channelMoves: String = "",
++    val order: String = "",
++) {
++    companion object {
++        fun parse(text: String): Map<String, String> = text.lineSequence().mapNotNull { line ->
++            val parts = line.split('=', limit = 2).map { it.trim() }
++            if (parts.size == 2 && parts.all { it.isNotEmpty() }) parts[0] to parts[1] else null
++        }.toMap()
++
++        fun validate(text: String): String? {
++            val entries = text.lineSequence().filter { it.isNotBlank() }.toList()
++            if (entries.any { line ->
++                val parts = line.split('=', limit = 2)
++                parts.size != 2 || parts.any { it.isBlank() } || parts[1].contains('=')
++            }) return "每行填写一条规则：原名称=新分组"
++            return null
++        }
++    }
++}
++
++object ChannelGroupOrganization {
++    private fun key(name: String): String = Normalizer.normalize(name, Normalizer.Form.NFKC)
++        .trim().lowercase(Locale.ROOT).replace(Regex("[\\s_-]+"), "")
++
++    private fun defaultGroup(name: String): String = when (key(name)) {
++        "央视", "央視", "央视频道", "央視頻道", "中央", "中央台", "中央频道", "中央頻道",
++        "cctv", "cctv频道", "cctv頻道", "cctv央视", "央视频道hd", "央视高清" -> "央视"
++        "卫视", "衛視", "卫视频道", "衛視頻道", "省级卫视", "省級衛視" -> "卫视"
++        "体育", "體育", "体育频道", "體育頻道" -> "体育"
++        "港澳台", "港澳臺", "港台", "港台频道", "港澳台频道" -> "港澳台"
++        "纪录片", "紀錄片", "纪录频道", "紀錄頻道" -> "纪录片"
++        "电影", "電影", "电影频道", "電影頻道" -> "电影"
++        "国际", "國際", "国际频道", "國際頻道" -> "国际"
++        else -> name.trim()
++    }
++
++    private fun autoGroup(channel: Channel, original: String): String {
++        val name = ChannelMergeIdentity.canonical(channel.standardName.ifBlank { channel.name })
++        if (Regex("(?i)^CCTV(?:[1-9]|1[0-7]|5[+]|[48]K)$").matches(name)) return "央视"
++        if (name.endsWith("卫视") || name.endsWith("衛視")) return "卫视"
++        if (key(original) in setOf("央视卫视", "央視衛視", "央视和卫视", "央视卫视台", "cctv卫视", "中央卫视")) return "其他"
++        return defaultGroup(original)
++    }
++
++    private fun resolveAlias(name: String, aliases: Map<String, String>): String {
++        var current = name
++        val seen = mutableSetOf<String>()
++        while (seen.add(key(current))) {
++            val next = aliases[key(current)] ?: return current
++            if (key(next) == key(current)) return next
++            current = next
++        }
++        return name // cyclic edits cannot discard channels
++    }
++
++    fun organize(input: ChannelGroupList, rules: ChannelGroupRules): ChannelGroupList {
++        if (!rules.automatic && rules.aliases.isBlank() && rules.channelMoves.isBlank() && rules.order.isBlank()) return input
++        val aliases = ChannelGroupRules.parse(rules.aliases).mapKeys { key(it.key) }
++        val moves = ChannelGroupRules.parse(rules.channelMoves).mapKeys { ChannelMergeIdentity.key(it.key) }
++        val manualDestinations = (aliases.values + moves.values).mapTo(mutableSetOf(), ::key)
++        // Groups carrying custom playback instructions must not be relocated or mixed.
++        val protectedNames = input.filter { it.config.isNotEmpty() }.mapTo(mutableSetOf()) { key(it.name) }
++        val groups = linkedMapOf<String, ChannelGroup>()
++        val buckets = linkedMapOf<String, MutableList<Channel>>()
++        input.forEach { group ->
++            if (group.config.isNotEmpty()) {
++                groups[group.name] = group
++                return@forEach
++            }
++            if (group.channelList.isEmpty()) return@forEach
++            group.channelList.forEach { channel ->
++                val identity = ChannelMergeIdentity.key(channel.standardName.ifBlank { channel.name })
++                val move = moves[identity] ?: moves[ChannelMergeIdentity.key(channel.name)]
++                val normalized = if (rules.automatic) defaultGroup(group.name) else group.name
++                val manual = aliases[key(group.name)] ?: aliases[key(normalized)]
++                val target = when {
++                    move != null -> move
++                    manual != null -> resolveAlias(manual, aliases)
++                    key(group.name) in manualDestinations -> group.name
++                    rules.automatic -> autoGroup(channel, group.name)
++                    else -> group.name
++                }.ifBlank { group.name }
++                val safeTarget = if (key(target) in protectedNames) group.name else target
++                if (key(safeTarget) in protectedNames) {
++                    groups[group.name] = group
++                } else {
++                    buckets.getOrPut(safeTarget) { mutableListOf() }.add(channel)
++                    groups.putIfAbsent(safeTarget, ChannelGroup(name = safeTarget))
++                }
++            }
++        }
++        val ordered = rules.order.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }
++            .map(::key).distinct().withIndex().associate { it.value to it.index }
++        val result = groups.values.map { group ->
++            val channels = buckets[group.name] ?: return@map group
++            val merged = channels.groupBy { ChannelMergeIdentity.key(it.standardName.ifBlank { it.name }) }
++                .values.map { same ->
++                    val first = same.first()
++                    if (same.size == 1) first else first.copy(
++                        lineList = ChannelLineList(same.flatMap { it.lineList }.distinctBy(ChannelMergeIdentity::lineIdentity)),
++                        logo = same.firstNotNullOfOrNull { it.logo?.takeIf(String::isNotBlank) },
++                        epgName = same.firstNotNullOfOrNull { it.epgName.takeIf(String::isNotBlank) }.orEmpty(),
++                        epgID = same.firstNotNullOfOrNull { it.epgID.takeIf(String::isNotBlank) }.orEmpty(),
++                    )
++                }
++            ChannelGroup(name = group.name, channelList = ChannelList(merged))
++        }
++        return ChannelGroupList(result.sortedBy { ordered[key(it.name)] ?: Int.MAX_VALUE })
++    }
++}
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt
+new file mode 100644
+index 0000000..d5e474d
+--- /dev/null
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt
+@@ -0,0 +1,53 @@
++package com.github.mytv.core.data.repositories.iptv
++
++import com.github.mytv.core.data.entities.channel.Channel
++import com.github.mytv.core.data.entities.channel.ChannelGroup
++import com.github.mytv.core.data.entities.channel.ChannelGroupList
++import com.github.mytv.core.data.entities.channel.ChannelLine
++import com.github.mytv.core.data.entities.channel.ChannelLineList
++import com.github.mytv.core.data.entities.channel.ChannelList
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class ChannelGroupOrganizationTest {
++    private fun channel(name: String, url: String = name) =
++        Channel(name = name, standardName = name, lineList = ChannelLineList(listOf(ChannelLine(url = url))))
++    private fun group(name: String, vararg channels: Channel) =
++        ChannelGroup(name, ChannelList(channels.toList()))
++
++    @Test
++    fun aliasesAndCombinedGroupsSplitAndMergeLines() {
++        val input = ChannelGroupList(listOf(
++            group("央视频道", channel("CCTV1高清", "a")),
++            group("央视", channel("CCTV1", "b"), channel("CCTV5+")),
++            group("央视卫视", channel("湖南卫视"), channel("CCTV4K"), channel("地方新闻")),
++            group("卫视频道", channel("浙江卫视")),
++        ))
++        val result = ChannelGroupOrganization.organize(input, ChannelGroupRules())
++        assertEquals(listOf("央视", "卫视", "其他"), result.map { it.name })
++        assertEquals(2, result.first().channelList.first().lineList.size)
++        assertEquals(3, result.first().channelList.size)
++        assertEquals(2, result[1].channelList.size)
++        assertEquals(1, result[2].channelList.size)
++    }
++
++    @Test
++    fun manualRulesOverrideAutomaticAndSort() {
++        val input = ChannelGroupList(listOf(
++            group("央视", channel("CCTV1"), channel("CCTV5")),
++            group("卫视", channel("湖南卫视"))
++        ))
++        val rules = ChannelGroupRules(aliases = "卫视=地方台", channelMoves = "CCTV5=体育", order = "体育\n地方台\n央视")
++        val result = ChannelGroupOrganization.organize(input, rules)
++        assertEquals(listOf("体育", "地方台", "央视"), result.map { it.name })
++        assertEquals("CCTV5", result.first().channelList.first().name)
++        assertEquals(result.map { it.name }, ChannelGroupOrganization.organize(result, rules).map { it.name })
++    }
++
++    @Test
++    fun configuredGroupStaysIntact() {
++        val protected = group("央视频道", channel("CCTV1")).copy(config = mapOf("IJKAD" to "123"))
++        val result = ChannelGroupOrganization.organize(ChannelGroupList(listOf(protected)), ChannelGroupRules())
++        assertEquals(protected, result.first())
++    }
++}
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainViewModel.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainViewModel.kt
+index 69ba087..376061e 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainViewModel.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainViewModel.kt
+@@ -140,7 +140,7 @@ class MainViewModel : ViewModel() {
+         // 分组隐藏/频道隐藏正则在设置（或网页面板、云同步）里改动后，
+         // Ready 状态下就地重算过滤结果，不再依赖返回时的整包 reload。
+         viewModelScope.launch {
+-            snapshotFlow { Configs.iptvChannelGroupHiddenList to Configs.iptvChannelHiddenList }
++            snapshotFlow { listOf(Configs.iptvChannelGroupHiddenList, Configs.iptvChannelHiddenList, Configs.iptvGroupRules, Configs.iptvChannelGroupEncrypted) }
+                 .drop(1)
+                 .collect { applyChannelFiltersToCurrentState() }
+         }
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/player/PlayerViewModel.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/player/PlayerViewModel.kt
+index 14cd774..a880158 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/player/PlayerViewModel.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/player/PlayerViewModel.kt
+@@ -109,6 +109,8 @@ class PlayerViewModel : ViewModel() {
+         Configs.iptvSimilarChannelMerge,
+         Configs.iptvChannelGroupHiddenList,
+         Configs.iptvChannelHiddenList,
++        Configs.iptvGroupRules,
++        Configs.iptvChannelGroupEncrypted,
+     )
+ 
+     /**
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
+index dfb69e0..c8a5fa0 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
+@@ -141,7 +141,7 @@ fun SettingsSourceScreen(
+ 
+                 SettingsListItem(
+                     headlineContent = stringResource(R.string.ui_channel_group_manage),
+-                    supportingContent = stringResource(R.string.settings_source_group_hidden_desc),
++                    supportingContent = "自动归类、合并、排序、移动频道及隐藏分组",
+                     valueLabel = if (hiddenCount == 0) {
+                         stringResource(R.string.ui_channel_group_count, allCount)
+                     } else {
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
+index 1ad9803..e2930fa 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
+@@ -32,6 +32,9 @@ import com.github.mytv.android.R
+ import com.github.mytv.core.designsystem.Icon.Filled
+ import androidx.compose.ui.res.stringResource
+ import com.github.mytv.android.ui.utils.adaptiveColumns
++import com.github.mytv.android.ui.utils.Configs
++import com.github.mytv.core.data.repositories.iptv.ChannelGroupOrganization
++import com.github.mytv.core.data.repositories.iptv.ChannelGroupRules
+ 
+ @Composable
+ fun SettingsChannelGroupVisibilityScreen(
+@@ -43,7 +46,13 @@ fun SettingsChannelGroupVisibilityScreen(
+ ) {
+     val childPadding = rememberChildPadding()
+     var showAddDialog by remember { mutableStateOf(false) }
+-    val groups = channelGroupListProvider()
++    var editor by remember { mutableStateOf(0) }
++    val rawGroups = channelGroupListProvider()
++    val rules = Configs.iptvGroupRules
++    val locked = Configs.iptvChannelGroupEncrypted
++    val groups = remember(rawGroups, rules, locked) {
++        if (locked) rawGroups else ChannelGroupOrganization.organize(rawGroups, rules)
++    }
+     val groupNames = remember(groups) { groups.mapTo(mutableSetOf()) { it.name } }
+     val hiddenNames = channelGroupNameHiddenListProvider()
+     // 其他订阅源里隐藏的分组（或网页面板按名称加的）在当前源里看不到，单独列出来便于取消隐藏
+@@ -71,6 +80,40 @@ fun SettingsChannelGroupVisibilityScreen(
+                 )
+             }
+ 
++            item(span = { GridItemSpan(maxLineSpan) }) {
++                ListItem(
++                    modifier = Modifier.handleKeyEvents(onSelect = {
++                        if (!locked) Configs.iptvGroupAuto = !Configs.iptvGroupAuto
++                    }),
++                    headlineContent = { Text("智能自动分类：" + if (rules.automatic && !locked) "开启" else "关闭") },
++                    supportingContent = { Text(if (locked) "分组加密已开启，暂不重组" else "合并央视频道、卫视频道等同义分类；拆分央视卫视混合组") },
++                    selected = false,
++                )
++            }
++            item(span = { GridItemSpan(maxLineSpan) }) {
++                ListItem(
++                    modifier = Modifier.handleKeyEvents(onSelect = { if (!locked) editor = 1 }),
++                    headlineContent = { Text("重命名 / 合并分组") },
++                    supportingContent = { Text("每行：旧分组=目标分组；多个旧分组可指向同一目标") },
++                    selected = false,
++                )
++            }
++            item(span = { GridItemSpan(maxLineSpan) }) {
++                ListItem(
++                    modifier = Modifier.handleKeyEvents(onSelect = { if (!locked) editor = 2 }),
++                    headlineContent = { Text("移动频道 / 新建分组") },
++                    supportingContent = { Text("每行：频道名=目标分组；新分组有频道后自动显示") },
++                    selected = false,
++                )
++            }
++            item(span = { GridItemSpan(maxLineSpan) }) {
++                ListItem(
++                    modifier = Modifier.handleKeyEvents(onSelect = { if (!locked) editor = 3 }),
++                    headlineContent = { Text("分组显示顺序") },
++                    supportingContent = { Text("每行填写一个分组名，按从上到下显示；未填写的排在后面") },
++                    selected = false,
++                )
++            }
+             items(otherHiddenNames) { name ->
+                 HiddenGroupNameItem(
+                     name = name,
+@@ -102,6 +145,38 @@ fun SettingsChannelGroupVisibilityScreen(
+         }
+     }
+ 
++    if (editor != 0) {
++        val mode = editor
++        SettingsTextEditDialog(
++            title = when (mode) {
++                1 -> "重命名 / 合并分组"
++                2 -> "移动频道 / 新建分组"
++                else -> "分组显示顺序"
++            },
++            initialValue = when (mode) {
++                1 -> rules.aliases
++                2 -> rules.channelMoves
++                else -> rules.order.ifBlank { groups.joinToString("\n") { it.name } }
++            },
++            singleLine = false,
++            hint = when (mode) {
++                1 -> "例：央视频道=央视。清空可恢复默认。"
++                2 -> "例：CCTV5=体育。清空可恢复自动归类。"
++                else -> "每行一个分组，清空可恢复默认顺序。"
++            },
++            validate = { if (mode == 3) null else ChannelGroupRules.validate(it) },
++            onConfirm = { value ->
++                when (mode) {
++                    1 -> Configs.iptvGroupAliases = value
++                    2 -> Configs.iptvGroupMoves = value
++                    3 -> Configs.iptvGroupOrder = value
++                }
++                editor = 0
++            },
++            onDismissRequest = { editor = 0 },
++        )
++    }
++
+     if (showAddDialog) {
+         SettingsTextEditDialog(
+             title = stringResource(R.string.ui_channel_group_hide_by_name),
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
+index f63572c..a402a04 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
+@@ -119,8 +119,22 @@ object Configs {
+         /** 订阅源缓存时间（毫秒） */
+         IPTV_SOURCE_CACHE_TIME,
+ 
+-        /** 订阅源分组隐藏列表 */
++        var iptvGroupAuto by SpState.boolean(KEY.IPTV_GROUP_AUTO.name, true)
++    var iptvGroupAliases by SpState.string(KEY.IPTV_GROUP_ALIASES.name, "")
++    var iptvGroupMoves by SpState.string(KEY.IPTV_GROUP_MOVES.name, "")
++    var iptvGroupOrder by SpState.string(KEY.IPTV_GROUP_ORDER.name, "")
++
++    val iptvGroupRules: com.github.mytv.core.data.repositories.iptv.ChannelGroupRules
++        get() = com.github.mytv.core.data.repositories.iptv.ChannelGroupRules(
++            iptvGroupAuto, iptvGroupAliases, iptvGroupMoves, iptvGroupOrder
++        )
++
++    /** 订阅源分组隐藏列表 */
+         IPTV_CHANNEL_GROUP_HIDDEN_LIST,
++        IPTV_GROUP_AUTO,
++        IPTV_GROUP_ALIASES,
++        IPTV_GROUP_MOVES,
++        IPTV_GROUP_ORDER,
+         IPTV_CHANNEL_HIDDEN_LIST,
+ 
+         /** 订阅源分组加密 */
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
+index 1c0ed93..41bd2b2 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
+@@ -7,6 +7,8 @@ import com.github.mytv.core.data.entities.channel.ChannelLineList
+ import com.github.mytv.core.data.entities.channel.ChannelList
+ import com.github.mytv.core.data.entities.epg.EpgList
+ import com.github.mytv.core.data.entities.epg.EpgList.Companion.match
++import com.github.mytv.core.data.repositories.iptv.ChannelMergeIdentity
++import com.github.mytv.core.data.repositories.iptv.ChannelGroupOrganization
+ import com.github.mytv.core.data.utils.ChannelUtil
+ 
+ object IptvChannelProcessor {
+@@ -31,10 +33,10 @@ object IptvChannelProcessor {
+                                         .asSequence()
+                                         .flatMap { channel ->
+                                             channel.lineList.asSequence().map { line ->
+-                                                line.copy(name = channel.name)
++                                                line.copy(name = line.name ?: channel.name)
+                                             }
+                                         }
+-                                        .distinctBy { it.url }
++                                        .distinctBy(ChannelMergeIdentity::lineIdentity)
+                                         .toList()
+ 
+                                     firstChannel.copy(
+@@ -58,7 +60,7 @@ object IptvChannelProcessor {
+                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
+                             channel.copy(
+                                 lineList = ChannelLineList(
+-                                    (channel.lineList + hybridLines).distinctBy { it.url }
++                                    (channel.lineList + hybridLines).distinctBy(ChannelMergeIdentity::lineIdentity)
+                                 )
+                             )
+                         }))
+@@ -70,7 +72,7 @@ object IptvChannelProcessor {
+                             val hybridLines = ChannelUtil.getHybridWebViewLines(channel.standardName)
+                             channel.copy(
+                                 lineList = ChannelLineList(
+-                                    (hybridLines + channel.lineList).distinctBy { it.url }
++                                    (hybridLines + channel.lineList).distinctBy(ChannelMergeIdentity::lineIdentity)
+                                 )
+                             )
+                         }))
+@@ -81,8 +83,11 @@ object IptvChannelProcessor {
+ 
+     suspend fun applyChannelFilters(groupList: ChannelGroupList): ChannelGroupList =
+         withContext(Dispatchers.Default) {
++            val visibleOriginal = ChannelGroupList(groupList.filter { it.name !in Configs.iptvChannelGroupHiddenList })
++            val organized = if (Configs.iptvChannelGroupEncrypted) visibleOriginal else
++                ChannelGroupOrganization.organize(visibleOriginal, Configs.iptvGroupRules)
+             ChannelGroupList(
+-                groupList.filter { it.name !in Configs.iptvChannelGroupHiddenList }.map { group ->
++                organized.filter { it.name !in Configs.iptvChannelGroupHiddenList }.map { group ->
+                     group.copy(
+                         channelList = ChannelList(group.channelList.filter { channel ->
+                             Configs.iptvChannelHiddenList.none { regex ->
