@@ -20,6 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Prepare permanent APK signing key
+        env:
+          MYTV_SIGNING_KEY_B64: ${{ secrets.MYTV_SIGNING_KEY_B64 }}
+          MYTV_SIGNING_PASSWORD: ${{ secrets.MYTV_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MYTV_SIGNING_KEY_B64" || -z "$MYTV_SIGNING_PASSWORD" ]]; then
+            echo "::error::Permanent signing is required. Configure MYTV_SIGNING_KEY_B64 and MYTV_SIGNING_PASSWORD in repository Actions secrets."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$MYTV_SIGNING_KEY_B64" | base64 --decode > "$RUNNER_TEMP/mytv-test.jks"
+          keytool -list -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass:env MYTV_SIGNING_PASSWORD -alias androiddebugkey >/dev/null
+          echo "KEYSTORE=$RUNNER_TEMP/mytv-test.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo 'KEY_ALIAS=androiddebugkey' >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Checkout project patch
         uses: actions/checkout@v4
         with:
@@ -101,29 +119,6 @@ jobs:
           packages: ''
       - name: Install Android SDK platform
         run: sdkmanager --install --channel=3 'platforms;android-37.0' 'build-tools;37.0.0'
-      - name: Prepare APK signing key
-        env:
-          MYTV_SIGNING_KEY_B64: ${{ secrets.MYTV_SIGNING_KEY_B64 }}
-          MYTV_SIGNING_PASSWORD: ${{ secrets.MYTV_SIGNING_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$MYTV_SIGNING_KEY_B64" && -n "$MYTV_SIGNING_PASSWORD" ]]; then
-            printf '%s' "$MYTV_SIGNING_KEY_B64" | base64 --decode > "$RUNNER_TEMP/mytv-test.jks"
-            chmod 600 "$RUNNER_TEMP/mytv-test.jks"
-            echo "KEYSTORE_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
-          elif [[ -n "$MYTV_SIGNING_KEY_B64" || -n "$MYTV_SIGNING_PASSWORD" ]]; then
-            echo "::error::Set both MyTV signing secrets"
-            exit 1
-          else
-            echo "::warning::No permanent signing secrets configured; this is a temporary-signature test APK, not an in-place upgrade."
-            keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass android -keypass android -alias androiddebugkey -dname 'CN=MyTV-Pro Test' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
-            echo 'KEYSTORE_PASSWORD=android' >> "$GITHUB_ENV"
-            echo 'KEY_PASSWORD=android' >> "$GITHUB_ENV"
-          fi
-          echo "KEYSTORE=$RUNNER_TEMP/mytv-test.jks" >> "$GITHUB_ENV"
-          echo 'KEY_ALIAS=androiddebugkey' >> "$GITHUB_ENV"
-          echo "VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Run tests and compile APKs
         working-directory: upstream
         run: |
@@ -146,6 +141,11 @@ jobs:
           cd dist
           ls -lh *.apk
           sha256sum *.apk > SHA256SUMS.txt
+          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          for apk in *.apk; do
+            "$signer" verify --print-certs "$apk" > "$apk.signature.txt"
+          done
+          test "$(grep 'Signer #1 certificate SHA-256 digest:' *.signature.txt | sed 's/^[^:]*://' | sort -u | wc -l)" -eq 1
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
