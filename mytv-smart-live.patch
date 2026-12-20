@@ -1311,15 +1311,24 @@ index 1ad9803..e2930fa 100644
          SettingsTextEditDialog(
              title = stringResource(R.string.ui_channel_group_hide_by_name),
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
-index f63572c..a402a04 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
-@@ -119,8 +119,22 @@ object Configs {
-         /** 订阅源缓存时间（毫秒） */
-         IPTV_SOURCE_CACHE_TIME,
+@@ -121,6 +121,10 @@ object Configs {
  
--        /** 订阅源分组隐藏列表 */
-+        var iptvGroupAuto by SpState.boolean(KEY.IPTV_GROUP_AUTO.name, true)
+         /** 订阅源分组隐藏列表 */
+         IPTV_CHANNEL_GROUP_HIDDEN_LIST,
++        IPTV_GROUP_AUTO,
++        IPTV_GROUP_ALIASES,
++        IPTV_GROUP_MOVES,
++        IPTV_GROUP_ORDER,
+         IPTV_CHANNEL_HIDDEN_LIST,
+ 
+         /** 订阅源分组加密 */
+@@ -841,6 +845,16 @@ object Configs {
+     /** 订阅源缓存时间（毫秒） */
+     var iptvSourceCacheTime by SpState.long(KEY.IPTV_SOURCE_CACHE_TIME.name, Constants.IPTV_SOURCE_CACHE_TIME)
+ 
++    var iptvGroupAuto by SpState.boolean(KEY.IPTV_GROUP_AUTO.name, true)
 +    var iptvGroupAliases by SpState.string(KEY.IPTV_GROUP_ALIASES.name, "")
 +    var iptvGroupMoves by SpState.string(KEY.IPTV_GROUP_MOVES.name, "")
 +    var iptvGroupOrder by SpState.string(KEY.IPTV_GROUP_ORDER.name, "")
@@ -1329,15 +1338,9 @@ index f63572c..a402a04 100644
 +            iptvGroupAuto, iptvGroupAliases, iptvGroupMoves, iptvGroupOrder
 +        )
 +
-+    /** 订阅源分组隐藏列表 */
-         IPTV_CHANNEL_GROUP_HIDDEN_LIST,
-+        IPTV_GROUP_AUTO,
-+        IPTV_GROUP_ALIASES,
-+        IPTV_GROUP_MOVES,
-+        IPTV_GROUP_ORDER,
-         IPTV_CHANNEL_HIDDEN_LIST,
+     /** 订阅源分组隐藏列表 */
+     var iptvChannelGroupHiddenList by SpState.stringSet(KEY.IPTV_CHANNEL_GROUP_HIDDEN_LIST.name, emptySet())
  
-         /** 订阅源分组加密 */
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
 index 1c0ed93..41bd2b2 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
