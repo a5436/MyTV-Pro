@@ -101,13 +101,28 @@ jobs:
           packages: ''
       - name: Install Android SDK platform
         run: sdkmanager --install --channel=3 'platforms;android-37.0' 'build-tools;37.0.0'
-      - name: Create temporary test signing key
+      - name: Prepare APK signing key
+        env:
+          MYTV_SIGNING_KEY_B64: ${{ secrets.MYTV_SIGNING_KEY_B64 }}
+          MYTV_SIGNING_PASSWORD: ${{ secrets.MYTV_SIGNING_PASSWORD }}
         run: |
-          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass android -keypass android -alias androiddebugkey -dname 'CN=MyTV-Pro Test' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
+          set -euo pipefail
+          if [[ -n "$MYTV_SIGNING_KEY_B64" && -n "$MYTV_SIGNING_PASSWORD" ]]; then
+            printf '%s' "$MYTV_SIGNING_KEY_B64" | base64 --decode > "$RUNNER_TEMP/mytv-test.jks"
+            chmod 600 "$RUNNER_TEMP/mytv-test.jks"
+            echo "KEYSTORE_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$MYTV_SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          elif [[ -n "$MYTV_SIGNING_KEY_B64" || -n "$MYTV_SIGNING_PASSWORD" ]]; then
+            echo "::error::Set both MyTV signing secrets"
+            exit 1
+          else
+            echo "::warning::No permanent signing secrets configured; this is a temporary-signature test APK, not an in-place upgrade."
+            keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/mytv-test.jks" -storepass android -keypass android -alias androiddebugkey -dname 'CN=MyTV-Pro Test' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS
+            echo 'KEYSTORE_PASSWORD=android' >> "$GITHUB_ENV"
+            echo 'KEY_PASSWORD=android' >> "$GITHUB_ENV"
+          fi
           echo "KEYSTORE=$RUNNER_TEMP/mytv-test.jks" >> "$GITHUB_ENV"
-          echo 'KEYSTORE_PASSWORD=android' >> "$GITHUB_ENV"
           echo 'KEY_ALIAS=androiddebugkey' >> "$GITHUB_ENV"
-          echo 'KEY_PASSWORD=android' >> "$GITHUB_ENV"
           echo "VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
       - name: Run tests and compile APKs
         working-directory: upstream
