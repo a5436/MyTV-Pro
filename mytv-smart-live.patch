@@ -172,10 +172,10 @@ index 59ce38e..19c6ff4 100644
  
 diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt
 new file mode 100644
-index 0000000..ecde2aa
+index 0000000..8085d19
 --- /dev/null
 +++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganization.kt
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,178 @@
 +package com.github.mytv.core.data.repositories.iptv
 +
 +import com.github.mytv.core.data.entities.channel.Channel
@@ -193,6 +193,7 @@ index 0000000..ecde2aa
 +    val aliases: String = "",
 +    val channelMoves: String = "",
 +    val order: String = "",
++    val channelOrder: String = "",
 +) {
 +    companion object {
 +        fun parse(text: String): Map<String, String> = text.lineSequence().mapNotNull { line ->
@@ -205,6 +206,17 @@ index 0000000..ecde2aa
 +
 +        fun isRuleName(name: String): Boolean =
 +            name.isNotBlank() && name.none { it == '=' || it == '\n' || it == '\r' }
++
++        // A line contains a display group followed by canonical channel IDs (tab separated).
++        fun channelOrderFor(text: String, group: String): List<String> = text.lineSequence()
++            .map { it.split('\t') }.firstOrNull { it.firstOrNull() == group }?.drop(1).orEmpty()
++
++        fun withChannelOrder(text: String, group: String, identities: List<String>): String {
++            require(group.none { it == '\t' || it == '\n' || it == '\r' })
++            val keep = text.lineSequence().filter { it.isNotBlank() && it.substringBefore('\t') != group }.toList()
++            val safe = identities.distinct().filter { it.isNotBlank() && it.none { c -> c == '\t' || c == '\n' || c == '\r' } }
++            return (keep + if (safe.isEmpty()) emptyList() else listOf((listOf(group) + safe).joinToString("\t"))).joinToString("\n")
++        }
 +
 +        /** Replace only rules for the selected channels; keep unrelated user rules. */
 +        fun withChannelMoves(text: String, selected: Set<String>, target: String): String {
@@ -279,7 +291,7 @@ index 0000000..ecde2aa
 +    private fun defaultRank(name: String) = groupOrder.indexOf(name).let { if (it < 0) Int.MAX_VALUE else it }
 +
 +    fun organize(input: ChannelGroupList, rules: ChannelGroupRules): ChannelGroupList {
-+        if (!rules.automatic && rules.aliases.isBlank() && rules.channelMoves.isBlank() && rules.order.isBlank()) return input
++        if (!rules.automatic && rules.aliases.isBlank() && rules.channelMoves.isBlank() && rules.order.isBlank() && rules.channelOrder.isBlank()) return input
 +        val aliases = ChannelGroupRules.parse(rules.aliases).mapKeys { key(it.key) }
 +        val moves = ChannelGroupRules.parse(rules.channelMoves).mapKeys { ChannelMergeIdentity.key(it.key) }
 +        val manualDestinations = (aliases.values + moves.values).mapTo(mutableSetOf(), ::key)
@@ -332,7 +344,12 @@ index 0000000..ecde2aa
 +            val sorted = if (!rules.automatic) merged else merged.sortedWith(
 +                compareBy<Channel> { channelNumber(it) }.thenComparator { a, b -> collator.compare(a.name, b.name) }
 +            )
-+            ChannelGroup(name = group.name, channelList = ChannelList(sorted))
++            val manualOrder = ChannelGroupRules.channelOrderFor(rules.channelOrder, group.name)
++                .withIndex().associate { it.value to it.index }
++            val display = if (manualOrder.isEmpty()) sorted else sorted.sortedBy {
++                manualOrder[ChannelGroupRules.channelIdentity(it)] ?: Int.MAX_VALUE
++            }
++            ChannelGroup(name = group.name, channelList = ChannelList(display))
 +        }
 +        return ChannelGroupList(result.sortedWith(compareBy<ChannelGroup> { ordered[key(it.name)] ?: Int.MAX_VALUE }.thenBy { if (rules.automatic) defaultRank(it.name) else 0 }))
 +    }
@@ -414,12 +431,35 @@ index 0000000..6331d67
 +        line.exoStartBufferMs,
 +    )
 +}
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvRepository.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvRepository.kt
+index ca0dc26..1c5303f 100644
+--- a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvRepository.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvRepository.kt
+@@ -225,7 +225,7 @@ class IptvRepository(
+                     currentCoroutineContext().ensureActive()
+                     val channels = decode(file.readText())
+                     currentCoroutineContext().ensureActive()
+-                    IptvChannelLoad(channels)
++                    IptvChannelLoad(channels, usedFallback = true)
+                 }
+             }
+             currentCoroutineContext().ensureActive()
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvSourceSnapshot.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvSourceSnapshot.kt
+index 20d113b..4026244 100644
+--- a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvSourceSnapshot.kt
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/IptvSourceSnapshot.kt
+@@ -68,4 +68,5 @@ internal data class IptvCacheProvenance(
+ class IptvChannelLoad(
+     val channels: ChannelGroupList,
+     val snapshot: IptvSourceSnapshot? = null,
++    val usedFallback: Boolean = false,
+ )
 diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt
 new file mode 100644
-index 0000000..36960c3
+index 0000000..fc90014
 --- /dev/null
 +++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LiveLineRanking.kt
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,70 @@
 +package com.github.mytv.core.data.repositories.iptv
 +
 +/** Ranking uses measured stable playback, not marketing names. */
@@ -433,9 +473,14 @@ index 0000000..36960c3
 +        val startupMs: Long = 0,
 +        val failedAt: Long = 0,
 +        val consecutiveFailures: Int = 0,
++        val successes: Int = 0,
++        val failures: Int = 0,
++        val stalls: Int = 0,
++        val bitrate: Int = 0,
++        val fps: Float = 0f,
 +    )
 +
-+    fun score(sample: Sample?, now: Long): Long {
++    fun score(sample: Sample?, now: Long, mode: Int = 0): Long {
 +        if (sample == null) return 0
 +        if (sample.failedAt > 0 && sample.failedAt >= sample.stableAt &&
 +            now - sample.failedAt in 0 until FAILURE_COOLDOWN_MS
@@ -454,7 +499,19 @@ index 0000000..36960c3
 +            else -> 0
 +        }
 +        val startup = sample.startupMs.coerceIn(0L, 15_000L)
-+        return (if (sample.height >= 1080) 40_000L else 10_000L) + resolution - startup / 15
++        val played = (sample.successes + sample.failures).coerceAtLeast(1)
++        val failurePenalty = (sample.failures * 2000L / played).coerceAtMost(2000)
++        val stallPenalty = (sample.stalls * 300L / sample.successes.coerceAtLeast(1)).coerceAtMost(3000)
++        val reliability = failurePenalty + stallPenalty
++        return when (mode) {
++            1 -> (if (sample.height >= 1080) 40_000L else 10_000L) + resolution * 2 - reliability - startup / 20
++            2 -> 25_000L - reliability * 3 - startup / 5 + resolution / 10
++            else -> {
++                // A frequently stalling HD line loses its verified-HD premium.
++                val reliableHd = sample.height >= 1080 && reliability < 2200
++                (if (reliableHd) 40_000L else 10_000L) + resolution - reliability - startup / 15
++            }
++        }
 +    }
 +
 +    fun rank(
@@ -463,10 +520,11 @@ index 0000000..36960c3
 +        sampleAt: (Int) -> Sample?,
 +        enabled: (Int) -> Boolean,
 +        hintedHeight: (Int) -> Int = { 0 },
++        mode: Int = 0,
 +    ): List<Int> = (0 until count).filter(enabled).sortedWith(
 +        compareByDescending<Int> {
-+            val measured = score(sampleAt(it), now)
-+            if (measured == 0L && hintedHeight(it) >= 1080) 20_000L else measured
++            val measured = score(sampleAt(it), now, mode)
++            if (measured == 0L && hintedHeight(it) >= 1080 && mode != 2) 20_000L else measured
 +        }
 +            .thenByDescending { hintedHeight(it) }
 +            .thenBy { it }
@@ -574,10 +632,10 @@ index cb2094c..38b3f6b 100644
      fun isSupport_xmlAndTextOnly() {
 diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt
 new file mode 100644
-index 0000000..b60276b
+index 0000000..3a84008
 --- /dev/null
 +++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/ChannelGroupOrganizationTest.kt
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,86 @@
 +package com.github.mytv.core.data.repositories.iptv
 +
 +import com.github.mytv.core.data.entities.channel.Channel
@@ -649,6 +707,15 @@ index 0000000..b60276b
 +    }
 +
 +    @Test
++    fun manualChannelOrderPreservesRemainingNumericOrder() {
++        val group = group("央视", channel("CCTV10"), channel("CCTV1"), channel("CCTV2"), channel("CCTV5"))
++        val order = ChannelGroupRules.withChannelOrder("", "央视", listOf("cctv5", "cctv2"))
++        val result = ChannelGroupOrganization.organize(ChannelGroupList(listOf(group)), ChannelGroupRules(channelOrder = order))
++        assertEquals(listOf("CCTV5", "CCTV2", "CCTV1", "CCTV10"), result.first().channelList.map { it.name })
++        assertEquals("", ChannelGroupRules.withChannelOrder(order, "央视", emptyList()))
++    }
++
++    @Test
 +    fun configuredGroupStaysIntact() {
 +        val protected = group("央视频道", channel("CCTV1")).copy(config = mapOf("IJKAD" to "123"))
 +        val result = ChannelGroupOrganization.organize(ChannelGroupList(listOf(protected)), ChannelGroupRules())
@@ -657,10 +724,10 @@ index 0000000..b60276b
 +}
 diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt
 new file mode 100644
-index 0000000..42faabf
+index 0000000..151f92d
 --- /dev/null
 +++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,101 @@
 +package com.github.mytv.core.data.repositories.iptv
 +
 +import com.github.mytv.core.data.entities.channel.Channel
@@ -742,6 +809,17 @@ index 0000000..42faabf
 +        assertEquals(listOf(1, 0), allowed)
 +        val afterCooldown = now + LiveLineRanking.FAILURE_COOLDOWN_MS
 +        assertEquals(0L, LiveLineRanking.score(samples[0], afterCooldown))
++    }
++
++    @Test fun timeoutRemainsEligibleAndSmoothModePrefersReliableLine() {
++        val now = 1_000_000L
++        val slowHd = LiveLineRanking.Sample(stableAt = now - 200, height = 2160, startupMs = 3000, successes = 1, stalls = 12)
++        val stableSd = LiveLineRanking.Sample(stableAt = now - 100, height = 720, startupMs = 300, successes = 5)
++        val timeout = LiveLineRanking.Sample(failedAt = now - 100, consecutiveFailures = 1)
++        val candidates = listOf(slowHd, stableSd, timeout)
++        val order = LiveLineRanking.rank(candidates.size, now, { candidates[it] }, { true }, mode = 2)
++        assertEquals(listOf(1, 0, 2), order)
++        assertEquals(listOf(2), LiveLineRanking.rank(3, now, { candidates[it] }, { it == 2 }))
 +    }
 +
 +    @Test fun equalQualityUsesMeasuredStartupSpeed() {
@@ -854,6 +932,84 @@ index 54e6de0..3207492 100644
      /** 配置 JSON 里带 `#`、逗号和冒号，必须整行收下，不能被当成频道行或参数拆开 */
      private val coreJson =
          """{"so":"https://example.com/tv.so","pkg":"com.a.b","sign":"30820353","resp":"{\"result\":\"ok\"}"}"""
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/about/AboutScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/about/AboutScreen.kt
+index d00688f..a4c0826 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/about/AboutScreen.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/about/AboutScreen.kt
+@@ -248,44 +248,7 @@ fun AboutScreen(
+                 )
+             }
+ 
+-            item {
+-                // 「新版本」用 primary 文字；行聚焦（反色底）时换成 inversePrimary 同族色
+-                var isUpdateRowFocused by remember { mutableStateOf(false) }
+-                ListItem(
+-                    modifier = Modifier
+-                        .onFocusChanged { isUpdateRowFocused = it.hasFocus }
+-                        .handleKeyEvents(onSelect = toUpdateScreen),
+-                    headlineContent = { Text(stringResource(R.string.ui_about_check_update)) },
+-                    trailingContent = {
+-                    val currentVersion = BuildConfig.VERSION_NAME
+-                    val latestVersion = latestVersionProvider().ifBlank { currentVersion }
+ 
+-                    Row(
+-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+-                        verticalAlignment = Alignment.CenterVertically,
+-                    ) {
+-                        if (latestVersion.compareVersion(currentVersion) > 0) {
+-                        Text(
+-                            stringResource(R.string.ui_about_update_new, latestVersion),
+-                            style = MaterialTheme.typography.labelLarge,
+-                            color = if (isUpdateRowFocused) dynamicCinema.focus.accent
+-                            else MaterialTheme.colorScheme.primary,
+-                        )
+-                        } else {
+-                        Text(stringResource(R.string.ui_about_update_none))
+-                        }
+-
+-                        Icon(
+-                            Filled.ChevronRight,
+-                            contentDescription = null,
+-                            modifier = Modifier.size(16.dp),
+-                        )
+-                    }
+-                    },
+-                    selected = false,
+-                    index = -1,
+-                )
+-            }
+         }
+     }
+ }
+@@ -377,27 +340,7 @@ private fun AboutPortraitContent(
+                     style = MaterialTheme.typography.bodySmall,
+                     color = colors.onSurfaceVariant,
+                 )
+-                PortraitPressable(
+-                    modifier = Modifier
+-                        .padding(top = 12.dp)
+-                        .fillMaxWidth()
+-                        .height(48.dp),
+-                    corners = Corners.all(24.dp),
+-                    pressedCorners = Corners.all(12.dp),
+-                    color = colors.primary,
+-                    contentColor = colors.onPrimary,
+-                    onClick = toUpdateScreen,
+-                    contentAlignment = Alignment.Center,
+-                ) {
+-                    Text(
+-                        text = if (hasUpdate) {
+-                            stringResource(R.string.ui_about_update_new, latestVersion)
+-                        } else {
+-                            stringResource(R.string.ui_about_check_update)
+-                        },
+-                        style = MaterialTheme.typography.labelLarge.emphasized(),
+-                    )
+-                }
++
+             }
+         }
+ 
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainScreen.kt
 index edf76e9..ffd3046 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screen/main/MainScreen.kt
@@ -929,8 +1085,22 @@ index 14cd774..a880158 100644
      )
  
      /**
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/SettingsScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/SettingsScreen.kt
+index bcae84c..6887fef 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/SettingsScreen.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/SettingsScreen.kt
+@@ -463,6 +463,9 @@ fun SettingsScreen(
+                         refresh = {
+                             settingsViewModel.iptvSourceList = Configs.iptvSourceList
+                         },
++                        onMembershipChanged = {
++                            if (settingsViewModel.iptvSourceCurrent.isAggregate) onReload()
++                        },
+                         onBackPressed = {
+                             if (!navController.navigateUp()) onBackPressed()
+                         },
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
-index dfb69e0..c8a5fa0 100644
+index dfb69e0..7c3a207 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/categories/SettingsSourceScreen.kt
 @@ -141,7 +141,7 @@ fun SettingsSourceScreen(
@@ -942,8 +1112,42 @@ index dfb69e0..c8a5fa0 100644
                      valueLabel = if (hiddenCount == 0) {
                          stringResource(R.string.ui_channel_group_count, allCount)
                      } else {
+@@ -156,18 +156,30 @@ fun SettingsSourceScreen(
+                 val hiddenCount = Configs.iptvChannelHiddenList.size
+ 
+                 SettingsListItem(
+-                    headlineContent = stringResource(R.string.ui_channel_hidden_list),
+-                    supportingContent = stringResource(R.string.ui_channel_hidden_list_desc),
++                    headlineContent = "隐藏频道（可视化）",
++                    supportingContent = "进入分组后直接勾选隐藏或恢复",
+                     valueLabel = if (hiddenCount == 0) {
+                         stringResource(R.string.ui_channel_hidden_list_empty)
+                     } else {
+                         stringResource(R.string.ui_channel_group_count, hiddenCount)
+                     },
+-                    onSelect = toChannelHiddenListScreen,
++                    onSelect = toChannelGroupVisibilityScreen,
+                     link = true,
+                 )
+             }
+ 
++            item(key = "source_hidden_regex_advanced") {
++                SettingsListItem(headlineContent = "高级隐藏正则", supportingContent = "仅供手工编辑已有规则", onSelect = toChannelHiddenListScreen, link = true)
++            }
++            item(key = "smart_line_mode") {
++                val modes = listOf("高清稳定优先", "画质优先", "流畅优先")
++                SettingsListItem(
++                    headlineContent = "智能线路优选",
++                    supportingContent = "OK 切换模式；都不会永久禁用超时线路",
++                    valueLabel = modes.getOrElse(Configs.iptvLineRankMode) { modes[0] },
++                    onSelect = { Configs.iptvLineRankMode = (Configs.iptvLineRankMode + 1) % modes.size },
++                )
++            }
+             item(key = "source_channel_alias") {
+                 val aliasMap = remember(Configs.iptvChannelNameAlias) {
+                     runCatching {
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
-index 1ad9803..be27015 100644
+index 1ad9803..8f80a34 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsChannelGroupVisibilityScreen.kt
 @@ -3,11 +3,16 @@ package com.github.mytv.android.ui.screen.settings.subcategories
@@ -976,7 +1180,7 @@ index 1ad9803..be27015 100644
  
  @Composable
  fun SettingsChannelGroupVisibilityScreen(
-@@ -42,78 +53,419 @@ fun SettingsChannelGroupVisibilityScreen(
+@@ -42,78 +53,471 @@ fun SettingsChannelGroupVisibilityScreen(
      onBackPressed: () -> Unit = {},
  ) {
      val childPadding = rememberChildPadding()
@@ -1035,7 +1239,15 @@ index 1ad9803..be27015 100644
 +                        GroupEditorAction("恢复自动排序", onSelect = { Configs.iptvGroupOrder = "" })
 +                    }
 +                }
-+                if (menu == "恢复移动规则") {
++                if (menu == "恢复合并 / 重命名") {
++                    val aliases = ChannelGroupRules.parse(rules.aliases).entries.toList()
++                    itemsIndexed(aliases, key = { _, entry -> entry.key }) { idx, entry ->
++                        GroupEditorAction(entry.key, "当前归入 ${entry.value} · OK 恢复", modifier = if (idx == 0) Modifier.focusOnLaunched() else Modifier, onSelect = {
++                            Configs.iptvGroupAliases = ChannelGroupRules.parse(rules.aliases).filterKeys { it != entry.key }.entries.joinToString("\n") { "${it.key}=${it.value}" }
++                            // Explicit moves saved by a merge may also need restoration separately.
++                        })
++                    }
++                } else if (menu == "恢复移动规则") {
 +                    val saved = ChannelGroupRules.parse(rules.channelMoves).entries.toList()
 +                    itemsIndexed(saved, key = { _, entry -> entry.key }) { idx, entry ->
 +                        GroupEditorAction(entry.key, "现位于 ${entry.value} · OK 恢复自动分类", modifier = if (idx == 0) Modifier.focusOnLaunched() else Modifier, onSelect = {
@@ -1048,6 +1260,20 @@ index 1ad9803..be27015 100644
 +                        GroupEditorAction(name.removePrefix("\\Q").removeSuffix("\\E"), "OK 恢复该隐藏规则", modifier = if (idx == 0) Modifier.focusOnLaunched() else Modifier, onSelect = { Configs.iptvChannelHiddenList = Configs.iptvChannelHiddenList - name })
 +                    }
 +                } else {
++                    if (menu == "合并分组" && showMergeTarget) {
++                        val presets = listOf("央视", "卫视", "港澳台", "地方台", "体育", "影视", "电影", "少儿", "纪录片", "新闻", "国际", "其他")
++                            .filter { preset -> groups.none { it.name == preset } && preset !in hiddenNames }
++                        items(presets) { target ->
++                            GroupEditorAction(target, "新建常用分组并合并", onSelect = {
++                                val ids = groups.filter { it.name in mergeSources }.flatMap { it.channelList }.map { ChannelGroupRules.channelIdentity(it) }.filter { ChannelGroupRules.isRuleName(it) }.toSet()
++                                if (ids.isNotEmpty()) Configs.iptvGroupMoves = ChannelGroupRules.withChannelMoves(Configs.iptvGroupMoves, ids, target)
++                                val aliases = ChannelGroupRules.parse(rules.aliases).toMutableMap()
++                                mergeSources.forEach { aliases[it] = target }; aliases.remove(target)
++                                Configs.iptvGroupAliases = aliases.entries.joinToString("\n") { "${it.key}=${it.value}" }
++                                mergeSources = emptySet(); showMergeTarget = false; menu = ""; notice = "已归入「$target」"
++                            })
++                        }
++                    }
 +                    val visibleGroups = when {
 +                        menu == "合并分组" -> groups.filter { it.config.isEmpty() && it.name !in hiddenNames && ChannelGroupRules.isRuleName(it.name) && (!showMergeTarget || it.name !in mergeSources) }
 +                        else -> groups
@@ -1166,6 +1392,7 @@ index 1ad9803..be27015 100644
 +            item { GroupEditorAction("分组排序", "上移、下移、恢复", enabled = !locked, onSelect = { menu = "分组排序" }) }
 +            item { GroupEditorAction("恢复隐藏频道", "查看并取消隐藏", enabled = !locked, onSelect = { menu = "恢复隐藏频道" }) }
 +            item { GroupEditorAction("恢复移动规则", "恢复单个频道", enabled = !locked, onSelect = { menu = "恢复移动规则" }) }
++            item { GroupEditorAction("恢复合并 / 重命名", "恢复分组归类规则", enabled = !locked, onSelect = { menu = "恢复合并 / 重命名" }) }
 +            item(span = { GridItemSpan(maxLineSpan) }) {
 +                Text("选择分组查看 / 移动 / 隐藏频道", style = MaterialTheme.typography.titleLarge)
 +            }
@@ -1297,6 +1524,7 @@ index 1ad9803..be27015 100644
 +    var selected by remember(group.name) { mutableStateOf(emptySet<String>()) }
 +    var choosingTarget by remember(group.name) { mutableStateOf(false) }
 +    var showNewGroup by remember(group.name) { mutableStateOf(false) }
++    var sortingChannels by remember(group.name) { mutableStateOf(false) }
 +    val canMove = !locked && group.config.isEmpty() && group.name !in hiddenNames
 +    val identities = group.channelList.map { ChannelGroupRules.channelIdentity(it) }
 +        .filter { ChannelGroupRules.isRuleName(it) }.toSet()
@@ -1319,13 +1547,40 @@ index 1ad9803..be27015 100644
 +
 +    AppScreen(
 +        modifier = modifier.padding(top = 10.dp),
-+        header = { BreadcrumbTitle(if (choosingTarget) "移动频道 / 选择目标分组" else "频道分组管理 / ${group.name}") },
++        header = { BreadcrumbTitle(if (choosingTarget) "移动频道 / 选择目标分组" else if (sortingChannels) "频道排序 / ${group.name}" else "频道分组管理 / ${group.name}") },
 +        canBack = true,
 +        onBackPressed = {
-+            if (choosingTarget) choosingTarget = false else onBackPressed()
++            if (choosingTarget) choosingTarget = false else if (sortingChannels) sortingChannels = false else onBackPressed()
 +        },
 +    ) {
-+        if (choosingTarget && canMove) {
++        if (sortingChannels && canMove) {
++            LazyVerticalGrid(
++                columns = GridCells.Fixed(1),
++                contentPadding = childPadding.copy(top = 10.dp).paddingValues,
++                horizontalArrangement = Arrangement.spacedBy(12.dp),
++                verticalArrangement = Arrangement.spacedBy(8.dp),
++            ) {
++                item(span = { GridItemSpan(maxLineSpan) }) {
++                    GroupEditorAction("恢复自动频道排序", "手动顺序立即保存，刷新订阅仍保留", modifier = Modifier.focusOnLaunched(), onSelect = {
++                        Configs.iptvGroupChannelOrder = ChannelGroupRules.withChannelOrder(Configs.iptvGroupChannelOrder, group.name, emptyList())
++                    })
++                }
++                itemsIndexed(group.channelList, key = { index, channel -> "${ChannelGroupRules.channelIdentity(channel)}:$index" }) { index, channel ->
++                    fun move(to: Int) {
++                        val ids = group.channelList.map { ChannelGroupRules.channelIdentity(it) }.toMutableList()
++                        if (to in ids.indices) {
++                            ids.add(to, ids.removeAt(index))
++                            Configs.iptvGroupChannelOrder = ChannelGroupRules.withChannelOrder(Configs.iptvGroupChannelOrder, group.name, ids)
++                        }
++                    }
++                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                        GroupEditorAction("${index + 1}. ${channel.name}", "OK 置顶", modifier = Modifier.weight(3f), onSelect = { move(0) })
++                        GroupEditorAction("上移", modifier = Modifier.weight(1f), enabled = index > 0, onSelect = { move(index - 1) })
++                        GroupEditorAction("下移", modifier = Modifier.weight(1f), enabled = index < group.channelList.lastIndex, onSelect = { move(index + 1) })
++                    }
++                }
++            }
++        } else if (choosingTarget && canMove) {
 +            LazyVerticalGrid(
 +                columns = GridCells.Fixed(adaptiveColumns(landscape = 3, portrait = 2)),
 +                contentPadding = childPadding.copy(top = 10.dp).paddingValues,
@@ -1357,6 +1612,7 @@ index 1ad9803..be27015 100644
 +                    GroupEditorAction("分组下移", modifier = Modifier.weight(1f), enabled = !locked && groupIndex in 0 until groups.lastIndex, onSelect = { onReorder(1) })
 +                }
 +                if (!locked) {
++                    GroupEditorAction("频道排序", "逐个上移 / 下移 / 置顶", enabled = canMove, onSelect = { sortingChannels = true })
 +                    Text("${group.channelList.size} 个频道 · 已选 ${activeSelection.size} 个", style = MaterialTheme.typography.titleMedium)
 +                    if (!canMove) Text("请取消隐藏后编辑；有独立播放配置的分组只可查看。")
 +                    LazyVerticalGrid(
@@ -1441,7 +1697,7 @@ index 1ad9803..be27015 100644
          )
      }
  }
-@@ -171,7 +523,7 @@ private fun ChannelGroupVisibilityItem(
+@@ -171,7 +575,7 @@ private fun ChannelGroupVisibilityItem(
                  modifier = Modifier.ifElse(isFocused, Modifier.basicMarquee()),
              )
          },
@@ -1450,8 +1706,381 @@ index 1ad9803..be27015 100644
          trailingContent = {
              if (!visibility) {
                  Icon(
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceRefreshViewModel.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceRefreshViewModel.kt
+index d85f971..5c115f7 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceRefreshViewModel.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceRefreshViewModel.kt
+@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateMapOf
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+@@ -41,6 +42,7 @@ class SettingsIptvSourceRefreshViewModel : ViewModel() {
+                                 lineCount = groupList.sumOf { it.channelList.sumOf { c -> c.lineList.size } },
+                                 cacheSize = cacheSize,
+                                 lastUpdate = lastModified,
++                                health = IptvSourceLoader.Health.UNKNOWN,
+                             )
+                         }
+                     } catch (_: Exception) {
+@@ -56,11 +58,10 @@ class SettingsIptvSourceRefreshViewModel : ViewModel() {
+         settingsViewModel: SettingsViewModel,
+         refresh: () -> Unit,
+     ) {
+-        if (iptvSourceDetails.values.any { it == IptvSourceDetail.Loading }) return
++        if (refreshJob?.isActive == true) return
+         refreshJob?.cancel()
+         refreshJob = viewModelScope.launch {
+             withContext(Dispatchers.IO) { refresh() }
+-            iptvSourceDetails.clear()
+             iptvSourceList.forEach { source ->
+                 iptvSourceDetails[source.hashCode()] = IptvSourceDetail.Loading
+             }
+@@ -74,7 +75,10 @@ class SettingsIptvSourceRefreshViewModel : ViewModel() {
+                         lineCount = channelGroupList.channelList.sumOf { it.lineList.size },
+                         cacheSize = cacheSize,
+                         lastUpdate = lastModified,
++                        health = IptvSourceLoader.healthOf(iptvSource),
+                     )
++                } catch (e: CancellationException) {
++                    throw e
+                 } catch (_: Exception) {
+                     iptvSourceDetails[iptvSource.hashCode()] = IptvSourceDetail.Error
+                 }
+@@ -82,6 +86,9 @@ class SettingsIptvSourceRefreshViewModel : ViewModel() {
+         }
+     }
+ 
++    fun refreshOne(source: IptvSource, settingsViewModel: SettingsViewModel) =
++        refreshAll(IptvSourceList(listOf(source)), settingsViewModel) {}
++
+     override fun onCleared() {
+         refreshJob?.cancel()
+         if (instance === this) instance = null
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceScreen.kt b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceScreen.kt
+index 423d022..422cd11 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceScreen.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screen/settings/subcategories/SettingsIptvSourceScreen.kt
+@@ -43,6 +43,7 @@ import com.github.mytv.android.ui.material.LocalPopupManager
+ import com.github.mytv.android.ui.material.SimplePopup
+ import com.github.mytv.android.ui.material.Tag
+ import com.github.mytv.android.ui.material.TagDefaults
++import com.github.mytv.android.ui.material.Snackbar
+ import com.github.mytv.android.ui.rememberChildPadding
+ import com.github.mytv.android.ui.screen.components.AppScaffoldHeaderBtn
+ import com.github.mytv.android.ui.screen.components.AppScreen
+@@ -52,6 +53,7 @@ import com.github.mytv.android.ui.utils.gridColumns
+ import com.github.mytv.android.ui.utils.handleKeyEvents
+ import com.github.mytv.android.ui.utils.ifElse
+ import com.github.mytv.android.ui.utils.IptvSourceLoader
++import com.github.mytv.android.ui.utils.Configs
+ import com.github.mytv.android.ui.utils.TagName
+ import com.github.mytv.android.R
+ import com.github.mytv.core.designsystem.Icon.Outlined
+@@ -74,6 +76,7 @@ fun SettingsIptvSourceScreen(
+     onUpdateIptvSource: (IptvSource, IptvSource) -> Unit = { _, _ -> },
+     onMoveIptvSource: (IptvSource, Int) -> Unit = { _, _ -> },
+     refresh: () -> Unit = {},
++    onMembershipChanged: () -> Unit = {},
+     onBackPressed: () -> Unit = {},
+ ) {
+     val iptvSourceList = IptvSourceList(iptvSourceListProvider())
+@@ -112,6 +115,8 @@ fun SettingsIptvSourceScreen(
+             onAddIptvSource = onAddIptvSource,
+             onUpdateIptvSource = onUpdateIptvSource,
+             onMoveIptvSource = onMoveIptvSource,
++            onRefreshSource = { refreshViewModel.refreshOne(it, settingsViewModel) },
++            onMembershipChanged = onMembershipChanged,
+         )
+     }
+ }
+@@ -128,6 +133,8 @@ private fun SettingsIptvSourceContent(
+     onAddIptvSource: (IptvSource) -> Unit = {},
+     onUpdateIptvSource: (IptvSource, IptvSource) -> Unit = { _, _ -> },
+     onMoveIptvSource: (IptvSource, Int) -> Unit = { _, _ -> },
++    onRefreshSource: (IptvSource) -> Unit = {},
++    onMembershipChanged: () -> Unit = {},
+ ) {
+     val iptvSourceList = iptvSourceListProvider()
+ 
+@@ -137,9 +144,9 @@ private fun SettingsIptvSourceContent(
+         .distinctBy { it.name to it.url }
+ 
+     // 成员解析依赖全局源列表，按列表整体缓存，避免条目重组时反复解码配置
+-    val aggregateMemberNames = remember(iptvSourceList) {
++    val aggregateMemberNames = remember(iptvSourceList, Configs.iptvDisabledAggregateSources) {
+         iptvSourceList.filter { it.isAggregate }.associate { source ->
+-            source to IptvSourceLoader.resolveAggregateSubSources(source).joinToString("、") { it.name }
++            source to IptvSourceLoader.resolveAggregateSubSources(source, includeDisabled = true).joinToString("、") { it.name + if (IptvSourceLoader.isEnabled(it)) "" else "（暂停）" }
+         }
+     }
+ 
+@@ -170,6 +177,19 @@ private fun SettingsIptvSourceContent(
+                 aggregateMemberNamesProvider = { aggregateMemberNames[iptvSource].orEmpty() },
+                 onSetCurrent = { onSetCurrent(iptvSource) },
+                 onDelete = { onDelete(iptvSource) },
++                onRefreshSource = { onRefreshSource(iptvSource) },
++                onToggleMember = if (iptvSource.isAggregate) null else ({
++                    val id = IptvSourceLoader.sourceId(iptvSource)
++                    val current = currentIptvSourceProvider()
++                    val members = if (current.isAggregate) IptvSourceLoader.resolveAggregateSubSources(current) else emptyList()
++                    if (IptvSourceLoader.isEnabled(iptvSource) && members.size == 1 && members.first() == iptvSource) {
++                        Snackbar.show("当前聚合至少保留一个启用的订阅源")
++                    } else {
++                    Configs.iptvDisabledAggregateSources = if (IptvSourceLoader.isEnabled(iptvSource))
++                        Configs.iptvDisabledAggregateSources + id else Configs.iptvDisabledAggregateSources - id
++                    onMembershipChanged()
++                    }
++                }),
+                 onClearCache = { onClearCache(iptvSource) },
+                 onEditAggregate = { editingAggregateSource = iptvSource },
+                 onEdit = { editingSource = iptvSource },
+@@ -264,6 +284,8 @@ private fun IptvSourceItem(
+     onSetCurrent: () -> Unit = {},
+     onDelete: () -> Unit = {},
+     onClearCache: () -> Unit = {},
++    onRefreshSource: () -> Unit = {},
++    onToggleMember: (() -> Unit)? = null,
+     onEditAggregate: () -> Unit = {},
+     onEdit: () -> Unit = {},
+     onMoveUp: (() -> Unit)? = null,
+@@ -340,7 +362,21 @@ private fun IptvSourceItem(
+                     Text("${stringResource(R.string.ui_iptv_source_custom_headers)}: ${iptvSource.httpHeaders}")
+                 }
+ 
++                if (!iptvSource.isAggregate && !IptvSourceLoader.isEnabled(iptvSource)) Text("已暂停聚合，仍可单独播放")
++                Text(when (iptvSourceDetail) {
++                    is IptvSourceDetail.Loading -> "正在刷新"
++                    is IptvSourceDetail.Error -> "刷新失败 · 可重试"
++                    is IptvSourceDetail.None -> "未检测"
++                    is IptvSourceDetail.Ready -> when (iptvSourceDetail.health) {
++                        IptvSourceLoader.Health.LOADED -> "目录已加载（未逐个验证视频）"
++                        IptvSourceLoader.Health.CACHED -> "刷新异常 · 使用上次缓存"
++                        IptvSourceLoader.Health.PARTIAL -> "部分来源异常 · 使用可用频道"
++                        IptvSourceLoader.Health.FAILED -> "空目录或加载失败"
++                        else -> "已有缓存 · 待检测"
++                    }
++                })
+                 if (iptvSourceDetail is IptvSourceDetail.Ready) {
++                    Text("${iptvSourceDetail.channelCount} 个频道 · ${iptvSourceDetail.lineCount} 条线路")
+                     val info = StringBuilder().apply {
+                         if (iptvSourceDetail.lastUpdate > 0) {
+                             val time = timeFormat.format(java.util.Date(iptvSourceDetail.lastUpdate))
+@@ -399,6 +435,8 @@ private fun IptvSourceItem(
+                 onClearCache()
+                 actionsVisible = false
+             },
++            onRefreshSource = { onRefreshSource(); actionsVisible = false },
++            onToggleMember = onToggleMember?.let { action -> { action(); actionsVisible = false } },
+             onEditAggregate = {
+                 onEditAggregate()
+                 actionsVisible = false
+@@ -442,6 +480,8 @@ private fun SettingsIptvSourceActions(
+     onSetCurrent: () -> Unit = {},
+     onDelete: () -> Unit = {},
+     onClearCache: () -> Unit = {},
++    onRefreshSource: () -> Unit = {},
++    onToggleMember: (() -> Unit)? = null,
+     onEditAggregate: () -> Unit = {},
+     onEdit: () -> Unit = {},
+     onMoveUp: (() -> Unit)? = null,
+@@ -480,6 +520,20 @@ private fun SettingsIptvSourceActions(
+                 )
+             }
+ 
++            item {
++                SettingsIptvSourceActionItem(
++                    title = "单独刷新 / 检测",
++                    imageVector = Filled.Refresh,
++                    onSelected = onRefreshSource,
++                )
++            }
++            if (onToggleMember != null) item {
++                SettingsIptvSourceActionItem(
++                    title = if (IptvSourceLoader.isEnabled(iptvSource)) "暂停参与聚合" else "恢复参与聚合",
++                    imageVector = Outlined.Settings,
++                    onSelected = onToggleMember,
++                )
++            }
+             item {
+                 SettingsIptvSourceActionItem(
+                     title = stringResource(R.string.ui_channel_view_delete),
+@@ -575,6 +629,7 @@ public sealed interface IptvSourceDetail {
+         val lineCount: Int,
+         val cacheSize: Long = 0,
+         val lastUpdate: Long = 0,
++        val health: IptvSourceLoader.Health = IptvSourceLoader.Health.UNKNOWN,
+     ) : IptvSourceDetail
+ }
+ 
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
+index 364e193..83e16f1 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
+@@ -15,6 +15,9 @@ import androidx.compose.ui.tooling.preview.Preview
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.material3.MaterialTheme
+ import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
++import com.github.mytv.android.ui.utils.SmartLiveLineHistory
+ import com.github.mytv.core.data.entities.channel.ChannelLine
+ import com.github.mytv.core.data.network.probeLatency
+ import com.github.mytv.core.data.utils.ChannelUtil
+@@ -39,16 +42,20 @@ fun ChannelLineItem(
+     onLongSelected: () -> Unit = {},
+     // 不能选的原因（频道页选融合频道来源时）：置灰、不测延迟，原因写在第二行
+     blockedReason: String? = null,
++    probeEpoch: Int = 0,
++    recommended: Boolean = false,
+ ) {
+     val line = lineProvider()
+     val lineIdx = lineIdxProvider()
+     val isSelected = isSelectedProvider()
+     val isDisabled = line.url in settingsVM.iptvChannelLineDisabledUrlList
+ 
+-    val lineDelay = rememberLineDelay(line, disabled = isDisabled || blockedReason != null)
++    val lineDelay = rememberLineDelay(line, disabled = isDisabled || blockedReason != null, probeEpoch = probeEpoch)
++    val history = remember(line, SmartLiveLineHistory.revision.intValue) { SmartLiveLineHistory.describe(line) }
+ 
+     // 类型写成标题后的次要色文字，不用小标签
+     val typeList = buildList {
++        if (recommended) add("优选")
+         if (line.supportPlayback) add(stringResource(R.string.ui_channel_info_replay))
+         if (line.hybridType == ChannelLine.HybridType.JavaScript) add("JavaScript")
+         if (line.hybridType == ChannelLine.HybridType.StalkerPortal) add("Stalker Portal")
+@@ -64,7 +71,7 @@ fun ChannelLineItem(
+         isDisabled -> stringResource(R.string.ui_channel_line_disabled)
+         line.hybridType == ChannelLine.HybridType.WebView -> null
+         lineDelay > 0L -> "$lineDelay ms"
+-        lineDelay < 0L -> stringResource(R.string.ui_channel_info_timeout)
++        lineDelay < 0L -> "测速超时 · 可试播"
+         else -> null
+     }
+ 
+@@ -79,36 +86,38 @@ fun ChannelLineItem(
+         // 聚合配置合并来的线路：第二行写来自哪个子源；不能选时接着写原因（没有子源名时只写原因，免得被长地址挤掉）
+         supporting = when {
+             blockedReason == null ->
+-                line.subSourceName?.let { stringResource(R.string.ui_channel_line_from_sub_source, it) } ?: line.url
++                listOfNotNull(line.subSourceName, history).joinToString(" · ")
+ 
+             line.subSourceName != null ->
+                 "${stringResource(R.string.ui_channel_line_from_sub_source, line.subSourceName.orEmpty())} · $blockedReason"
+ 
+             else -> blockedReason
+         },
+-        supportingMaxLines = 1,
++        supportingMaxLines = 3,
+         trailingText = delayText,
+-        trailingColor = if (lineDelay < 0L) MaterialTheme.colorScheme.error else Color.Unspecified,
++        trailingColor = Color.Unspecified,
+     )
+ }
+ 
++private val lineProbePermits = Semaphore(2)
++
+ @Composable
+-private fun rememberLineDelay(line: ChannelLine, disabled: Boolean): Long {
++private fun rememberLineDelay(line: ChannelLine, disabled: Boolean, probeEpoch: Int): Long {
+     // 订阅源级开关：当前源勾选「关闭延迟检测」时不发起测延迟请求，直接不显示延迟标签
+     val enabled = !disabled && !settingsVM.iptvSourceCurrent.disableDelayDetection
+-    var elapsedTime by remember(line, enabled) { mutableLongStateOf(0) }
++    var elapsedTime by remember(line, enabled, probeEpoch) { mutableLongStateOf(0) }
+ 
+     if (enabled) {
+-        LaunchedEffect(line, enabled) {
++        LaunchedEffect(line, enabled, probeEpoch) {
+             elapsedTime = try {
+-                line.url.probeLatency { builder ->
++                lineProbePermits.withPermit { line.url.probeLatency { builder ->
+                     builder.apply {
+                         line.httpUserAgent.nullIfBlank()?.let { header("User-Agent", it) }
+                         line.httpReferrer.nullIfBlank()?.let { header("Referer", it) }
+                         line.httpOrigin.nullIfBlank()?.let { header("Origin", it) }
+                         line.httpCookie.nullIfBlank()?.let { header("Cookie", it) }
+                     }
+-                }
++                } }
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (_: Exception) {
+diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItemList.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItemList.kt
+index ddf6c8d..2b3de7c 100644
+--- a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItemList.kt
++++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItemList.kt
+@@ -7,6 +7,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.mutableIntStateOf
++import com.github.mytv.android.ui.utils.SmartLiveLineHistory
++import com.github.mytv.android.ui.screen.settings.settingsVM
++import com.github.mytv.android.ui.screensold.components.OverlayListItem
+ import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.snapshotFlow
+ import androidx.compose.ui.Modifier
+@@ -38,6 +44,11 @@ fun ChannelLineItemList(
+     blockedReasonProvider: (ChannelLine) -> String? = { null },
+ ) {
+     val lineList = lineListProvider()
++    var probeEpoch by remember { mutableIntStateOf(0) }
++    val disabled = settingsVM.iptvChannelLineDisabledUrlList
++    val recommended = remember(lineList, disabled, SmartLiveLineHistory.revision.intValue) {
++        SmartLiveLineHistory.rank(lineList, disabled).firstOrNull()
++    }
+ 
+     val listState = rememberLazyListState(max(0, lineList.indexOf(currentLineProvider()) - 2))
+     val coroutineScope = rememberCoroutineScope()
+@@ -53,7 +64,7 @@ fun ChannelLineItemList(
+ 
+     fun scrollToLast() {
+         coroutineScope.launch {
+-            listState.scrollToItem(lineList.lastIndex)
++            listState.scrollToItem(lineList.size)
+             lastFocusRequester.tryRequestFocus()
+         }
+     }
+@@ -70,15 +81,17 @@ fun ChannelLineItemList(
+         contentPadding = PaddingValues(vertical = 4.dp),
+         verticalArrangement = Arrangement.spacedBy(4.dp),
+     ) { _ ->
++        item {
++            OverlayListItem(
++                modifier = Modifier.focusRequester(firstFocusRequester).handleKeyEvents(onSelect = { probeEpoch++; onUserAction() }),
++                headline = "重新测速",
++                supporting = "仅测试连接，超时仍可试播；实播数据优先",
++                selected = false,
++            )
++        }
+         itemsIndexed(lineList) { index, line ->
+             ChannelLineItem(
+                 modifier = Modifier
+-                    .ifElse(
+-                        index == 0,
+-                        Modifier
+-                            .focusRequester(firstFocusRequester)
+-                            .handleKeyEvents(onUp = { scrollToLast() })
+-                    )
+                     .ifElse(
+                         index == lineList.lastIndex,
+                         Modifier
+@@ -94,6 +107,8 @@ fun ChannelLineItemList(
+                     onLineLongPressed(line)
+                 },
+                 blockedReason = blockedReasonProvider(line),
++                probeEpoch = probeEpoch,
++                recommended = recommended == index,
+             )
+         }
+     }
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
-index ca45efe..60218c5 100644
+index ca45efe..7f34c03 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
 @@ -1,5 +1,6 @@
@@ -1479,7 +2108,7 @@ index ca45efe..60218c5 100644
      val urlIdx = lineList.indexOfFirst { line ->
          line.url !in disabledUrlList && line.url in playableUrlList
      }
-@@ -254,6 +259,73 @@ class MainContentState(
+@@ -254,6 +259,82 @@ class MainContentState(
  
      private var lastProcessedLine: ChannelLine? = null
  
@@ -1488,12 +2117,13 @@ index ca45efe..60218c5 100644
 +    private var smartAttempt = 0L
 +    private var smartReadyMs: Long? = null
 +    private var smartStartedAt = 0L
++    private var smartVerified = false
 +    private var smartStableJob: Job? = null
 +    private var smartBufferJob: Job? = null
 +
 +    private fun smartLiveActive(): Boolean =
 +        _currentPlaybackEpgProgramme == null && _externalChannel == null &&
-+            fusionSession == null && SmartLiveLineHistory.isAggregated(_currentChannel.lineList)
++            fusionSession == null && _currentChannel.lineList.isNotEmpty() && _currentChannel.lineList.none { it.fusionId != null }
 +
 +    private fun cancelSmartJobs() {
 +        smartStableJob?.cancel()
@@ -1519,7 +2149,11 @@ index ca45efe..60218c5 100644
 +                ) return@launch
 +            }
 +            val height = player.observedVideoHeight.takeIf { it > 0 } ?: player.metadata.video?.height ?: 0
-+            SmartLiveLineHistory.stable(line, height, startup)
++            SmartLiveLineHistory.stable(
++                line, height, startup, player.metadata.video?.bitrate ?: 0,
++                player.realtimeFrameRate ?: player.metadata.video?.frameRate ?: 0f, !smartVerified,
++            )
++            smartVerified = true
 +        }
 +    }
 +
@@ -1532,6 +2166,10 @@ index ca45efe..60218c5 100644
 +        if (videoPlayerState.isPlaybackSuspended) return true
 +        cancelSmartJobs()
 +        smartReadyMs = null
++        if (_currentChannel.lineList.size <= 1) {
++            if (smartTriedLines.add(_currentChannelLineIdx)) SmartLiveLineHistory.failed(currentChannelLine)
++            return false
++        }
 +        if (!smartTriedLines.add(_currentChannelLineIdx)) return true
 +        SmartLiveLineHistory.failed(currentChannelLine)
 +        val next = SmartLiveLineHistory.rank(
@@ -1553,7 +2191,7 @@ index ca45efe..60218c5 100644
      /** 停滞自动重载计数与时间戳（见 [INTERRUPT_RELOAD_WINDOW_MS] / [MAX_INTERRUPT_RELOADS]） */
      private var interruptReloadAttempts = 0
      private var lastInterruptReloadAtMs = 0L
-@@ -451,12 +523,23 @@ class MainContentState(
+@@ -451,12 +532,23 @@ class MainContentState(
          }
  
      private fun registerPlayerListeners() {
@@ -1577,7 +2215,7 @@ index ca45efe..60218c5 100644
              // 离开融合频道（或融合频道已删除）：新线路就绪才取消画面一路的静音，免得旧台原声先冒出来
              if (fusionSession == null) videoPlayerState.fusionMuted = false
              settingsViewModel.iptvChannelLinePlayableUrlList += currentChannelLine.url
-@@ -467,7 +550,8 @@ class MainContentState(
+@@ -467,7 +559,8 @@ class MainContentState(
          }
  
          videoPlayerState.onError {
@@ -1587,23 +2225,26 @@ index ca45efe..60218c5 100644
  
              settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
              settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
-@@ -489,7 +573,8 @@ class MainContentState(
+@@ -489,7 +582,8 @@ class MainContentState(
          }
  
          videoPlayerState.onInterrupt {
 -            if (_isPlaybackEndedOptionScreenVisible) return@onInterrupt
 +            if (registeredPlayer !== videoPlayerState || _isPlaybackEndedOptionScreenVisible) return@onInterrupt
-+            if (SmartLiveLineHistory.isAggregated(_currentChannel.lineList) && handleSmartFailure()) return@onInterrupt
++            if (smartLiveActive() && handleSmartFailure()) return@onInterrupt
              val now = System.currentTimeMillis()
              if (now - lastInterruptReloadAtMs > INTERRUPT_RELOAD_WINDOW_MS) {
                  interruptReloadAttempts = 0
-@@ -521,6 +606,25 @@ class MainContentState(
+@@ -521,6 +615,28 @@ class MainContentState(
          }
  
          videoPlayerState.onIsBuffering { isBuffering ->
 +            if (registeredPlayer !== videoPlayerState) return@onIsBuffering
 +            if (smartLiveActive()) {
 +                if (isBuffering) {
++                    if (smartReadyMs != null && !registeredPlayer.isPlaybackSuspended && smartBufferJob?.isActive != true) {
++                        SmartLiveLineHistory.stalled(currentChannelLine)
++                    }
 +                    smartStableJob?.cancel()
 +                    smartBufferJob?.cancel()
 +                    val attempt = smartAttempt
@@ -1623,7 +2264,7 @@ index ca45efe..60218c5 100644
              if (isBuffering) {
                  _isTempChannelScreenVisible = true
              } else {
-@@ -865,6 +969,8 @@ class MainContentState(
+@@ -865,6 +981,8 @@ class MainContentState(
          isReplacePlaybackEpgProgramme: Boolean = true,
          /** 融合频道：把这次指定的线路写回融合频道的画面一路（自动换线、重载、恢复上次播放时不写） */
          persistFusionLine: Boolean = true,
@@ -1632,19 +2273,20 @@ index ca45efe..60218c5 100644
      ) {
          val isFusion = FusionListOps.fusionIdOf(channel) != null
          if (isFusion && playbackEpgProgramme != null) {
-@@ -885,6 +991,11 @@ class MainContentState(
+@@ -885,6 +1003,12 @@ class MainContentState(
              }
              return
          }
 +        cancelSmartJobs()
 +        if (!smartFailover || channel != _currentChannel) smartTriedLines.clear()
 +        smartAttempt++
++        smartVerified = false
 +        smartReadyMs = null
 +        smartStartedAt = SystemClock.elapsedRealtime()
          // 校准页开着时换到了别的台（预约到点、语音换台等）：这次校准作废
          fusionCalibration?.let { calibration ->
              if (FusionListOps.fusionIdOf(channel) != calibration.fusion.id) closeFusionCalibration()
-@@ -917,7 +1028,9 @@ class MainContentState(
+@@ -917,7 +1041,9 @@ class MainContentState(
          }
  
          if (!transientPlayback) settingsViewModel.iptvChannelLastPlayLineIdx = realLineIdx
@@ -1655,7 +2297,7 @@ index ca45efe..60218c5 100644
              settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
              settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
          }
-@@ -1235,6 +1348,7 @@ class MainContentState(
+@@ -1235,6 +1361,7 @@ class MainContentState(
  
      /** 播放页销毁（MainContentState 被丢弃）：释放声音一路，连同复用的 Media3 播放器 */
      fun releaseFusionPlayers() {
@@ -1663,7 +2305,7 @@ index ca45efe..60218c5 100644
          releaseFusion()
          fusionAudioPlayerPool.release()
      }
-@@ -1395,6 +1509,7 @@ class MainContentState(
+@@ -1395,6 +1522,7 @@ class MainContentState(
       */
      private fun currentChannelGroupConfig(): Map<String, String> {
          if (!Configs.iptvChannelGroupConfigEnable) return emptyMap()
@@ -1703,10 +2345,10 @@ index 032c1d1..aa97ce7 100644
                  cachedEnhancementView?.setVideoSize(width, height)
              }
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
-index f63572c..e82ca60 100644
+index f63572c..2bd99e1 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
-@@ -121,6 +121,10 @@ object Configs {
+@@ -121,6 +121,13 @@ object Configs {
  
          /** 订阅源分组隐藏列表 */
          IPTV_CHANNEL_GROUP_HIDDEN_LIST,
@@ -1714,10 +2356,13 @@ index f63572c..e82ca60 100644
 +        IPTV_GROUP_ALIASES,
 +        IPTV_GROUP_MOVES,
 +        IPTV_GROUP_ORDER,
++        IPTV_GROUP_CHANNEL_ORDER,
++        IPTV_LINE_RANK_MODE,
++        IPTV_DISABLED_AGGREGATE_SOURCES,
          IPTV_CHANNEL_HIDDEN_LIST,
  
          /** 订阅源分组加密 */
-@@ -841,6 +845,16 @@ object Configs {
+@@ -841,6 +848,20 @@ object Configs {
      /** 订阅源缓存时间（毫秒） */
      var iptvSourceCacheTime by SpState.long(KEY.IPTV_SOURCE_CACHE_TIME.name, Constants.IPTV_SOURCE_CACHE_TIME)
  
@@ -1725,16 +2370,20 @@ index f63572c..e82ca60 100644
 +    var iptvGroupAliases by SpState.string(KEY.IPTV_GROUP_ALIASES.name, "")
 +    var iptvGroupMoves by SpState.string(KEY.IPTV_GROUP_MOVES.name, "")
 +    var iptvGroupOrder by SpState.string(KEY.IPTV_GROUP_ORDER.name, "")
++    var iptvGroupChannelOrder by SpState.string(KEY.IPTV_GROUP_CHANNEL_ORDER.name, "")
++    // 0: 高清稳定优先, 1: 画质优先, 2: 流畅优先
++    var iptvLineRankMode by SpState.int(KEY.IPTV_LINE_RANK_MODE.name, 0)
++    var iptvDisabledAggregateSources by SpState.stringSet(KEY.IPTV_DISABLED_AGGREGATE_SOURCES.name, emptySet())
 +
 +    val iptvGroupRules: com.github.mytv.core.data.repositories.iptv.ChannelGroupRules
 +        get() = com.github.mytv.core.data.repositories.iptv.ChannelGroupRules(
-+            iptvGroupAuto, iptvGroupAliases, iptvGroupMoves, iptvGroupOrder
++            iptvGroupAuto, iptvGroupAliases, iptvGroupMoves, iptvGroupOrder, iptvGroupChannelOrder
 +        )
 +
      /** 订阅源分组隐藏列表 */
      var iptvChannelGroupHiddenList by SpState.stringSet(KEY.IPTV_CHANNEL_GROUP_HIDDEN_LIST.name, emptySet())
  
-@@ -2429,6 +2443,10 @@ object Configs {
+@@ -2429,6 +2450,13 @@ object Configs {
              pythonServiceList = pythonServiceList,
              iptvChannelGroupHiddenList = iptvChannelGroupHiddenList,
              iptvChannelHiddenList = iptvChannelHiddenList,
@@ -1742,10 +2391,13 @@ index f63572c..e82ca60 100644
 +            iptvGroupAliases = iptvGroupAliases,
 +            iptvGroupMoves = iptvGroupMoves,
 +            iptvGroupOrder = iptvGroupOrder,
++            iptvGroupChannelOrder = iptvGroupChannelOrder,
++            iptvLineRankMode = iptvLineRankMode,
++            iptvDisabledAggregateSources = iptvDisabledAggregateSources,
              iptvChannelGroupEncrypted = iptvChannelGroupEncrypted,
              iptvChannelGroupConfigEnable = iptvChannelGroupConfigEnable,
              iptvHybridMode = iptvHybridMode,
-@@ -2634,6 +2652,10 @@ object Configs {
+@@ -2634,6 +2662,13 @@ object Configs {
          configs.iptvSourceCurrentIdx?.let { iptvSourceCurrentIdx = it }
          configs.iptvChannelGroupHiddenList?.let { iptvChannelGroupHiddenList = it }
          configs.iptvChannelHiddenList?.let { iptvChannelHiddenList = it }
@@ -1753,10 +2405,13 @@ index f63572c..e82ca60 100644
 +        configs.iptvGroupAliases?.let { iptvGroupAliases = it }
 +        configs.iptvGroupMoves?.let { iptvGroupMoves = it }
 +        configs.iptvGroupOrder?.let { iptvGroupOrder = it }
++        configs.iptvGroupChannelOrder?.let { iptvGroupChannelOrder = it }
++        configs.iptvLineRankMode?.let { iptvLineRankMode = it }
++        configs.iptvDisabledAggregateSources?.let { iptvDisabledAggregateSources = it }
          configs.iptvChannelGroupEncrypted?.let { iptvChannelGroupEncrypted = it }
          configs.iptvChannelGroupConfigEnable?.let { iptvChannelGroupConfigEnable = it }
          configs.iptvHybridMode?.let { iptvHybridMode = it }
-@@ -2857,6 +2879,10 @@ object Configs {
+@@ -2857,6 +2892,13 @@ object Configs {
          val pythonServiceList: PythonServiceList? = null,
          val iptvChannelGroupHiddenList: Set<String>? = null,
          val iptvChannelHiddenList: Set<String>? = null,
@@ -1764,11 +2419,14 @@ index f63572c..e82ca60 100644
 +        val iptvGroupAliases: String? = null,
 +        val iptvGroupMoves: String? = null,
 +        val iptvGroupOrder: String? = null,
++        val iptvGroupChannelOrder: String? = null,
++        val iptvLineRankMode: Int? = null,
++        val iptvDisabledAggregateSources: Set<String>? = null,
          val iptvChannelGroupEncrypted: Boolean? = null,
          val iptvChannelGroupConfigEnable: Boolean? = null,
          val iptvHybridMode: IptvHybridMode? = null,
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
-index 1c0ed93..791da90 100644
+index 1c0ed93..75110a6 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvChannelProcessor.kt
 @@ -7,6 +7,8 @@ import com.github.mytv.core.data.entities.channel.ChannelLineList
@@ -1820,7 +2478,7 @@ index 1c0ed93..791da90 100644
 +                ChannelGroupOrganization.organize(visibleOriginal, Configs.iptvGroupRules)
              ChannelGroupList(
 -                groupList.filter { it.name !in Configs.iptvChannelGroupHiddenList }.map { group ->
-+                organized.filter { it.name !in Configs.iptvChannelGroupHiddenList }.map { group ->
++                organized.filter { it.name !in Configs.iptvChannelGroupHiddenList && (!Configs.iptvGroupAuto || Configs.iptvChannelGroupEncrypted || it.name.trim() !in setOf("更新时间", "更新日期", "广告")) }.map { group ->
                      group.copy(
                          channelList = ChannelList(group.channelList.filter { channel ->
                              Configs.iptvChannelHiddenList.none { regex ->
@@ -1830,7 +2488,7 @@ index 1c0ed93..791da90 100644
                          })
                      )
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
-index a5db038..81b1cac 100644
+index a5db038..51b2062 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/IptvSourceLoader.kt
 @@ -8,6 +8,8 @@ import kotlinx.coroutines.awaitAll
@@ -1842,10 +2500,46 @@ index a5db038..81b1cac 100644
  import com.github.mytv.core.data.entities.channel.Channel
  import com.github.mytv.core.data.entities.channel.ChannelGroupList
  import com.github.mytv.core.data.entities.channel.ChannelLineList
-@@ -91,16 +93,19 @@ object IptvSourceLoader {
+@@ -21,18 +23,27 @@ import com.github.mytv.core.data.utils.Globals
+ import com.github.mytv.core.data.utils.Logger
+ import com.github.mytv.core.data.utils.SP
+ import java.io.File
++import java.security.MessageDigest
++import java.util.concurrent.ConcurrentHashMap
+ 
+ /** 订阅源加载；后台边界包括 repository 构造、统计日志和聚合收尾，不减少它们的总工作量。 */
+ object IptvSourceLoader {
+     private val log = Logger.create("IptvSourceLoader")
+ 
+-    fun resolveAggregateSubSources(source: IptvSource): List<IptvSource> {
++    enum class Health { UNKNOWN, LOADED, CACHED, PARTIAL, FAILED }
++    private val health = ConcurrentHashMap<String, Health>()
++    fun sourceId(source: IptvSource): String = MessageDigest.getInstance("SHA-256")
++        .digest((source.name + "\u0000" + source.url).toByteArray(Charsets.UTF_8))
++        .joinToString("") { "%02x".format(it.toInt() and 255) }
++    fun isEnabled(source: IptvSource) = sourceId(source) !in Configs.iptvDisabledAggregateSources
++    fun healthOf(source: IptvSource): Health = health[sourceId(source)] ?: Health.UNKNOWN
++    fun resolveAggregateSubSources(source: IptvSource, includeDisabled: Boolean = false): List<IptvSource> {
+         val sources = Configs.iptvSourceList
+         return source.aggregateSources.mapNotNull { ref ->
+             sources.firstOrNull {
+                 it.name == ref.name && it.url == ref.url && !it.isAggregate && it != source
+             }
+-        }.distinctBy { it.name to it.url }
++        }.distinctBy { it.name to it.url }.filter { includeDisabled || isEnabled(it) }
+     }
+ 
+     fun previewRequest(source: IptvSource, cacheTime: Long) = IptvSourcePreviewRequest(
+@@ -87,20 +98,22 @@ object IptvSourceLoader {
+         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+     ): ChannelGroupList = withContext(ioDispatcher) {
+         currentCoroutineContext().ensureActive()
+-        if (!source.isAggregate) return@withContext IptvRepository(source, ioDispatcher).getChannelGroupList(cacheTime)
++        if (!source.isAggregate) return@withContext loadOne(source, cacheTime, ioDispatcher)
  
          val subSources = resolveAggregateSubSources(source)
-         if (subSources.isEmpty()) throw IllegalStateException("聚合配置未包含可用的订阅源")
+-        if (subSources.isEmpty()) throw IllegalStateException("聚合配置未包含可用的订阅源")
++        if (subSources.isEmpty()) { health[sourceId(source)] = Health.FAILED; throw IllegalStateException("聚合配置未包含启用的订阅源") }
 +        val permits = Semaphore(4)
          val results = subSources.map { subSource ->
              async {
@@ -1859,8 +2553,7 @@ index a5db038..81b1cac 100644
 -                    Result.failure<ChannelGroupList>(ex)
 +                permits.withPermit {
 +                    try {
-+                        Result.success(IptvRepository(subSource, ioDispatcher).getChannelGroupList(cacheTime)
-+                            .withInheritedProxy(subSource.httpProxy))
++                        Result.success(loadOne(subSource, cacheTime, ioDispatcher).withInheritedProxy(subSource.httpProxy))
 +                    } catch (ex: CancellationException) {
 +                        throw ex
 +                    } catch (ex: Exception) {
@@ -1870,15 +2563,59 @@ index a5db038..81b1cac 100644
                  }
              }
          }.awaitAll()
+@@ -109,13 +122,42 @@ object IptvSourceLoader {
+             result.getOrNull()?.let { subSource.name to it }
+         }
+         if (loaded.isEmpty()) {
++            health[sourceId(source)] = Health.FAILED
+             throw results.firstNotNullOfOrNull { it.exceptionOrNull() }
+                 ?: IllegalStateException("聚合配置加载失败")
+         }
++        health[sourceId(source)] = when {
++            loaded.size < subSources.size -> Health.PARTIAL
++            subSources.any { healthOf(it) == Health.CACHED || healthOf(it) == Health.FAILED } -> Health.PARTIAL
++            else -> Health.LOADED
++        }
+         AggregatedChannelMerger.merge(loaded.map { it.second }, loaded.map { it.first })
+             .also { currentCoroutineContext().ensureActive() }
+     }
+ 
++    private suspend fun loadOne(source: IptvSource, cacheTime: Long, dispatcher: CoroutineDispatcher): ChannelGroupList {
++        return try {
++            val loaded = IptvRepository(source, dispatcher).loadChannelGroupList(cacheTime, captureSnapshot = false)
++            health[sourceId(source)] = when {
++                loaded.usedFallback -> Health.CACHED
++                loaded.channels.none { it.channelList.isNotEmpty() } -> Health.FAILED
++                else -> Health.LOADED
++            }
++            loaded.channels
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            val cached = readChannelGroupListCache(source)
++            if (cached != null && cached.isNotEmpty()) {
++                health[sourceId(source)] = Health.CACHED
++                cached
++            } else {
++                health[sourceId(source)] = Health.FAILED
++                throw e
++            }
++        }
++    }
++
+     suspend fun loadCachedChannelGroupList(source: IptvSource): ChannelGroupList? =
+         withContext(Dispatchers.IO) {
+             if (!source.isAggregate) return@withContext readChannelGroupListCache(source)
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
 new file mode 100644
-index 0000000..1925cfd
+index 0000000..5c3190f
 --- /dev/null
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,129 @@
 +package com.github.mytv.android.ui.utils
 +
 +import android.content.Context
++import androidx.compose.runtime.mutableIntStateOf
 +import com.github.mytv.core.data.entities.channel.ChannelLine
 +import com.github.mytv.core.data.repositories.iptv.ChannelMergeIdentity
 +import com.github.mytv.core.data.repositories.iptv.LiveLineRanking
@@ -1888,10 +2625,11 @@ index 0000000..1925cfd
 +/** A bounded, device-local history. Store a digest rather than stream credentials or URLs. */
 +internal object SmartLiveLineHistory {
 +    private const val MAX_ENTRIES = 1500
++    val revision = mutableIntStateOf(0)
 +    private val prefs by lazy { Globals.context.getSharedPreferences("smart_live_line_history_v1", Context.MODE_PRIVATE) }
 +
 +    fun isAggregated(lines: List<ChannelLine>) =
-+        lines.size > 1 && lines.any { it.subSourceName != null } && lines.none { it.fusionId != null }
++        lines.size > 1 && lines.none { it.fusionId != null }
 +
 +    private fun id(line: ChannelLine): String {
 +        val normalized = ChannelMergeIdentity.lineIdentity(line).first
@@ -1905,19 +2643,24 @@ index 0000000..1925cfd
 +
 +    private fun read(key: String): LiveLineRanking.Sample? {
 +        val fields = prefs.getString(key, null)?.split('|') ?: return null
-+        if (fields.size !in 4..5) return null
++        if (fields.size !in 4..10) return null
 +        return LiveLineRanking.Sample(
 +            stableAt = fields[0].toLongOrNull() ?: return null,
 +            height = fields[1].toIntOrNull() ?: return null,
 +            startupMs = fields[2].toLongOrNull() ?: return null,
 +            failedAt = fields[3].toLongOrNull() ?: return null,
 +            consecutiveFailures = fields.getOrNull(4)?.toIntOrNull() ?: 0,
++            successes = fields.getOrNull(5)?.toIntOrNull() ?: 0,
++            failures = fields.getOrNull(6)?.toIntOrNull() ?: 0,
++            stalls = fields.getOrNull(7)?.toIntOrNull() ?: 0,
++            bitrate = fields.getOrNull(8)?.toIntOrNull() ?: 0,
++            fps = fields.getOrNull(9)?.toFloatOrNull() ?: 0f,
 +        )
 +    }
 +
 +    private fun write(key: String, sample: LiveLineRanking.Sample) {
 +        val editor = prefs.edit()
-+        editor.putString(key, listOf(sample.stableAt, sample.height, sample.startupMs, sample.failedAt, sample.consecutiveFailures).joinToString("|"))
++        editor.putString(key, listOf(sample.stableAt, sample.height, sample.startupMs, sample.failedAt, sample.consecutiveFailures, sample.successes, sample.failures, sample.stalls, sample.bitrate, sample.fps).joinToString("|"))
 +        val all = prefs.all
 +        if (all.size >= MAX_ENTRIES && key !in all) {
 +            all.entries.sortedBy { entry ->
@@ -1927,11 +2670,43 @@ index 0000000..1925cfd
 +            }.take(all.size - MAX_ENTRIES + 1).forEach { editor.remove(it.key) }
 +        }
 +        editor.apply()
++        revision.intValue++
 +    }
 +
-+    fun stable(line: ChannelLine, height: Int, startupMs: Long) = runCatching {
++    fun stable(line: ChannelLine, height: Int, startupMs: Long, bitrate: Int = 0, fps: Float = 0f, newSession: Boolean = true) = runCatching {
 +        val key = id(line)
-+        write(key, LiveLineRanking.Sample(System.currentTimeMillis(), height.coerceAtLeast(0), startupMs, 0))
++        val previous = read(key) ?: LiveLineRanking.Sample()
++        val count = previous.successes + if (newSession || previous.successes == 0) 1 else 0
++        write(key, previous.copy(
++            stableAt = System.currentTimeMillis(), height = height.coerceAtLeast(0), startupMs = startupMs,
++            failedAt = 0, consecutiveFailures = 0, successes = count.coerceAtMost(1000),
++            bitrate = bitrate.coerceAtLeast(0), fps = fps.coerceAtLeast(0f),
++        ))
++    }
++
++    fun stalled(line: ChannelLine) = runCatching {
++        val key = id(line)
++        val previous = read(key) ?: LiveLineRanking.Sample()
++        write(key, previous.copy(stalls = (previous.stalls + 1).coerceAtMost(3000)))
++    }
++
++    fun sample(line: ChannelLine): LiveLineRanking.Sample? = runCatching { read(id(line)) }.getOrNull()
++    fun describe(line: ChannelLine): String {
++        val sample = sample(line) ?: return "未实播验证"
++        val now = System.currentTimeMillis()
++        val fields = mutableListOf<String>()
++        if (sample.failedAt > sample.stableAt && now - sample.failedAt in 0 until LiveLineRanking.FAILURE_COOLDOWN_MS) {
++            fields += if (sample.consecutiveFailures >= 2) "多次播放失败 · 可重试" else "疑似播放超时 · 可重试"
++        } else if (sample.stableAt > 0 && now - sample.stableAt in 0 until LiveLineRanking.SUCCESS_TTL_MS) {
++            fields += "实播验证"
++        } else fields += "待复测"
++        if (sample.height > 0) fields += "${sample.height}行"
++        if (sample.bitrate > 0) fields += String.format(java.util.Locale.ROOT, "%.1f Mbps", sample.bitrate / 1000000f)
++        if (sample.fps > 0) fields += String.format(java.util.Locale.ROOT, "%.0f fps", sample.fps)
++        if (sample.startupMs > 0) fields += "起播 ${sample.startupMs}ms"
++        if (sample.successes + sample.failures > 0) fields += "稳定 ${sample.successes}次 / 失败 ${sample.failures}次"
++        if (sample.stalls > 0) fields += "缓冲 ${sample.stalls}次"
++        return fields.joinToString(" · ")
 +    }
 +
 +    fun failed(line: ChannelLine) = runCatching {
@@ -1939,7 +2714,7 @@ index 0000000..1925cfd
 +        val previous = read(key) ?: LiveLineRanking.Sample()
 +        val now = System.currentTimeMillis()
 +        val count = if (now - previous.failedAt in 0 until LiveLineRanking.FAILURE_COOLDOWN_MS) previous.consecutiveFailures + 1 else 1
-+        write(key, previous.copy(failedAt = now, consecutiveFailures = count.coerceAtMost(100)))
++        write(key, previous.copy(failedAt = now, consecutiveFailures = count.coerceAtMost(100), failures = (previous.failures + 1).coerceAtMost(1000)))
 +    }
 +
 +    // Cold-start hints are only tie breakers for lines without actual playback evidence.
@@ -1962,6 +2737,7 @@ index 0000000..1925cfd
 +            sampleAt = { samples[it] },
 +            enabled = { it !in excluded && lines[it].url !in disabled },
 +            hintedHeight = { hint(lines[it]) },
++            mode = Configs.iptvLineRankMode,
 +        )
 +    }
 +}
