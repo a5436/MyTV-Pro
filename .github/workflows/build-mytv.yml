@@ -141,11 +141,22 @@ jobs:
           cd dist
           ls -lh *.apk
           sha256sum *.apk > SHA256SUMS.txt
+          set -euo pipefail
           signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          expected="$(keytool -exportcert -keystore "$KEYSTORE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          echo "Expected permanent certificate SHA-256: $expected"
           for apk in *.apk; do
-            "$signer" verify --print-certs "$apk" > "$apk.signature.txt"
+            echo "Verifying $apk"
+            "$signer" verify --print-certs "$apk" | tee "$apk.signature.txt"
+            normalized="$(tr -d ':' < "$apk.signature.txt")"
+            if [[ "${normalized,,}" != *"$expected"* ]]; then
+              echo "::error::APK $apk does not match the configured permanent signing certificate."
+              exit 1
+            fi
           done
-          test "$(grep 'Signer #1 certificate SHA-256 digest:' *.signature.txt | sed 's/^[^:]*://' | sort -u | wc -l)" -eq 1
+          echo "$expected" > SIGNING_CERT_SHA256.txt
+          echo "All APKs match the permanent signing certificate."
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
