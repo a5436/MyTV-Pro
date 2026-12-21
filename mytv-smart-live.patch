@@ -530,6 +530,64 @@ index 0000000..fc90014
 +            .thenBy { it }
 +    )
 +}
+diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealth.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealth.kt
+new file mode 100644
+index 0000000..f30fbce
+--- /dev/null
++++ b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealth.kt
+@@ -0,0 +1,52 @@
++package com.github.mytv.core.data.repositories.iptv
++
++/** A 500ms sampler. Measure cumulative stalls, not just a single buffering timeout. */
++class LivePlaybackHealth {
++    data class Result(val unhealthy: Boolean, val stable: Boolean, val stallCount: Int)
++    private val window = ArrayDeque<Boolean>()
++    private var consecutiveGood = 0
++    private var consecutiveBad = 0
++    private var startupTicks = 0
++    private var stallCount = 0
++
++    fun reset() {
++        window.clear()
++        consecutiveGood = 0
++        consecutiveBad = 0
++        startupTicks = 0
++        stallCount = 0
++    }
++
++    fun tick(ready: Boolean, playing: Boolean): Result {
++        if (!ready) {
++            startupTicks++
++            return Result(startupTicks >= 40, false, stallCount)
++        }
++        if (playing) {
++            consecutiveGood++
++            consecutiveBad = 0
++        } else {
++            consecutiveBad++
++            consecutiveGood = 0
++            // Ignore a single half-second wobble in the recorded stall count.
++            if (consecutiveBad == 2) stallCount++
++        }
++        window.addLast(!playing)
++        if (window.size > 60) window.removeFirst()
++        // >= 8s continuously stuck, or >= 6s of stalls spread across the last 30s.
++        val bad = window.count { it }
++        var episodes = 0
++        var run = 0
++        for (sample in window) {
++            if (sample) {
++                run++
++                if (run == 2) episodes++
++            } else run = 0
++        }
++        return Result(
++            unhealthy = consecutiveBad >= 16 || (episodes >= 2 && bad >= 12) || (episodes >= 3 && bad >= 6),
++            stable = consecutiveGood >= 50,
++            stallCount = stallCount,
++        )
++    }
++}
 diff --git a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt b/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt
 index 282e372..2436469 100644
 --- a/core/data/src/main/java/com/github/mytv/core/data/repositories/iptv/parser/M3uIptvParser.kt
@@ -720,6 +778,52 @@ index 0000000..3a84008
 +        val protected = group("央视频道", channel("CCTV1")).copy(config = mapOf("IJKAD" to "123"))
 +        val result = ChannelGroupOrganization.organize(ChannelGroupList(listOf(protected)), ChannelGroupRules())
 +        assertEquals(protected, result.first())
++    }
++}
+diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealthTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealthTest.kt
+new file mode 100644
+index 0000000..b37a146
+--- /dev/null
++++ b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/LivePlaybackHealthTest.kt
+@@ -0,0 +1,40 @@
++package com.github.mytv.core.data.repositories.iptv
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class LivePlaybackHealthTest {
++    @Test fun repeatedShortStallsTriggerFailover() {
++        val health = LivePlaybackHealth()
++        repeat(2) {
++            repeat(2) { assertFalse(health.tick(true, false).unhealthy) }
++            repeat(8) { assertFalse(health.tick(true, true).unhealthy) }
++        }
++        health.tick(true, false)
++        assertTrue(health.tick(true, false).unhealthy)
++    }
++
++    @Test fun oneShortStallDoesNotTriggerFailover() {
++        val health = LivePlaybackHealth()
++        repeat(4) { assertFalse(health.tick(true, false).unhealthy) }
++        repeat(49) { assertFalse(health.tick(true, true).stable) }
++        assertTrue(health.tick(true, true).stable)
++    }
++
++    @Test fun continuousStallAndStartupTimeout() {
++        val health = LivePlaybackHealth()
++        repeat(15) { assertFalse(health.tick(true, false).unhealthy) }
++        assertTrue(health.tick(true, false).unhealthy)
++        health.reset()
++        repeat(39) { assertFalse(health.tick(false, false).unhealthy) }
++        assertTrue(health.tick(false, false).unhealthy)
++    }
++
++    @Test fun suspensionClearsOldStalls() {
++        val health = LivePlaybackHealth()
++        repeat(10) { health.tick(true, false) }
++        health.reset()
++        repeat(10) { assertFalse(health.tick(true, false).unhealthy) }
 +    }
 +}
 diff --git a/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt b/core/data/src/test/java/com/github/mytv/core/data/repositories/iptv/SmartLiveAggregationTest.kt
@@ -1917,7 +2021,7 @@ index 423d022..422cd11 100644
  }
  
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
-index 364e193..83e16f1 100644
+index 364e193..5f41031 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/channelline/components/ChannelLineItem.kt
 @@ -15,6 +15,9 @@ import androidx.compose.ui.tooling.preview.Preview
@@ -1948,7 +2052,7 @@ index 364e193..83e16f1 100644
  
      // 类型写成标题后的次要色文字，不用小标签
      val typeList = buildList {
-+        if (recommended) add("优选")
++        if (recommended) add(if (SmartLiveLineHistory.isVerified(line)) "实播优选" else "试播候选")
          if (line.supportPlayback) add(stringResource(R.string.ui_channel_info_replay))
          if (line.hybridType == ChannelLine.HybridType.JavaScript) add("JavaScript")
          if (line.hybridType == ChannelLine.HybridType.StalkerPortal) add("Stalker Portal")
@@ -2080,7 +2184,7 @@ index ddf6c8d..2b3de7c 100644
          }
      }
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
-index ca45efe..7f34c03 100644
+index ca45efe..11e75ae 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/main/components/MainContentState.kt
 @@ -1,5 +1,6 @@
@@ -2090,7 +2194,15 @@ index ca45efe..7f34c03 100644
  import androidx.compose.runtime.Composable
  import androidx.compose.runtime.DisposableEffect
  import androidx.compose.runtime.LaunchedEffect
-@@ -51,6 +52,7 @@ import com.github.mytv.android.ui.utils.FusionCalibrationRequest
+@@ -39,6 +40,7 @@ import com.github.mytv.core.data.entities.epg.EpgProgrammeReserveList
+ import com.github.mytv.core.data.entities.epg.EpgList.Companion.match
+ import com.github.mytv.core.data.entities.epg.EpgList.Companion.recentProgramme
+ import com.github.mytv.core.data.managers.VirtualEpgProgrammeManager
++import com.github.mytv.core.data.repositories.iptv.LivePlaybackHealth
+ import com.github.mytv.core.data.utils.ChannelUtil
+ import com.github.mytv.core.data.utils.Constants
+ import com.github.mytv.core.data.utils.Globals
+@@ -51,6 +53,7 @@ import com.github.mytv.android.ui.utils.FusionCalibrationRequest
  import com.github.mytv.android.ui.utils.FusionListOps
  import com.github.mytv.android.ui.utils.FusionNavigation
  import com.github.mytv.android.ui.utils.IptvSourceLoader
@@ -2098,7 +2210,7 @@ index ca45efe..7f34c03 100644
  import com.github.mytv.android.ui.material.Snackbar
  import com.github.mytv.android.ui.screen.settings.SettingsViewModel
  import com.github.mytv.android.ui.screen.settings.settingsVM
-@@ -77,6 +79,9 @@ internal fun resolveAvailableLineIdx(
+@@ -77,6 +80,9 @@ internal fun resolveAvailableLineIdx(
      playableHostList: Set<String>,
      disabledUrlList: Set<String>,
  ): Int {
@@ -2108,7 +2220,16 @@ index ca45efe..7f34c03 100644
      val urlIdx = lineList.indexOfFirst { line ->
          line.url !in disabledUrlList && line.url in playableUrlList
      }
-@@ -254,6 +259,82 @@ class MainContentState(
+@@ -121,6 +127,8 @@ class MainContentState(
+                 field = value
+                 fusionSession?.rebindVideo(value)
+                 registerPlayerListeners()
++                smartReadyMs = null
++                startSmartWatchdog()
+             }
+         }
+     companion object {
+@@ -254,6 +262,104 @@ class MainContentState(
  
      private var lastProcessedLine: ChannelLine? = null
  
@@ -2118,71 +2239,93 @@ index ca45efe..7f34c03 100644
 +    private var smartReadyMs: Long? = null
 +    private var smartStartedAt = 0L
 +    private var smartVerified = false
-+    private var smartStableJob: Job? = null
-+    private var smartBufferJob: Job? = null
++    private var smartWatchJob: Job? = null
++    private var smartExhaustedAt = 0L
 +
 +    private fun smartLiveActive(): Boolean =
 +        _currentPlaybackEpgProgramme == null && _externalChannel == null &&
 +            fusionSession == null && _currentChannel.lineList.isNotEmpty() && _currentChannel.lineList.none { it.fusionId != null }
 +
 +    private fun cancelSmartJobs() {
-+        smartStableJob?.cancel()
-+        smartStableJob = null
-+        smartBufferJob?.cancel()
-+        smartBufferJob = null
++        smartWatchJob?.cancel()
++        smartWatchJob = null
 +    }
 +
-+    private fun scheduleSmartStable() {
-+        if (!smartLiveActive() || videoPlayerState.isPlaybackSuspended) return
-+        val startup = smartReadyMs ?: return
++    private fun startSmartWatchdog() {
++        cancelSmartJobs()
++        if (!smartLiveActive() || currentChannelLine.hybridType == ChannelLine.HybridType.WebView) return
 +        val player = videoPlayerState
 +        val attempt = smartAttempt
 +        val line = currentChannelLine
-+        smartStableJob?.cancel()
-+        smartStableJob = coroutineScope.launch {
-+            // A start event alone isn't enough: require sustained, uninterrupted actual playback.
-+            repeat(25) {
-+                delay(1000)
-+                if (attempt != smartAttempt || player !== videoPlayerState ||
-+                    !smartLiveActive() || player.isPlaybackSuspended ||
-+                    player.isBuffering || !player.isPlaying || player.error != null
-+                ) return@launch
++        val health = LivePlaybackHealth()
++        smartWatchJob = coroutineScope.launch {
++            var lastStallCount = 0
++            while (attempt == smartAttempt && player === videoPlayerState && smartLiveActive()) {
++                delay(500)
++                if (attempt != smartAttempt || player !== videoPlayerState || !smartLiveActive()) break
++                if (!player.isInitialized || player.isPlaybackSuspended) {
++                    health.reset()
++                    lastStallCount = 0
++                    continue
++                }
++                val now = SystemClock.elapsedRealtime()
++                val playing = player.isPlaying && !player.isActuallyBuffering && !player.isBuffering && player.error == null
++                if (playing && smartReadyMs == null) smartReadyMs = (now - smartStartedAt).coerceAtLeast(0L)
++                val result = health.tick(ready = smartReadyMs != null, playing = playing)
++                if (result.stallCount > lastStallCount) SmartLiveLineHistory.stalled(line)
++                lastStallCount = result.stallCount
++                if (result.stable) {
++                    if (!smartVerified || smartTriedLines.isNotEmpty()) {
++                        val height = player.observedVideoHeight.takeIf { it > 0 } ?: player.metadata.video?.height ?: 0
++                        SmartLiveLineHistory.stable(
++                            line, height, smartReadyMs ?: 0L, player.metadata.video?.bitrate ?: 0,
++                            player.realtimeFrameRate ?: player.metadata.video?.frameRate ?: 0f, !smartVerified,
++                        )
++                        smartVerified = true
++                    }
++                    // A recovered line opens a new failover round for a future outage.
++                    smartTriedLines.clear()
++                    smartExhaustedAt = 0L
++                } else if (result.unhealthy && _currentChannel.lineList.size > 1) {
++                    if (smartExhaustedAt != 0L && now - smartExhaustedAt >= 45_000L) {
++                        smartTriedLines.clear()
++                        smartExhaustedAt = 0L
++                    }
++                    if (_currentChannelLineIdx !in smartTriedLines) {
++                        if (handleSmartFailure()) {
++                            if (attempt != smartAttempt) return@launch
++                            health.reset()
++                            lastStallCount = 0
++                        }
++                    }
++                }
 +            }
-+            val height = player.observedVideoHeight.takeIf { it > 0 } ?: player.metadata.video?.height ?: 0
-+            SmartLiveLineHistory.stable(
-+                line, height, startup, player.metadata.video?.bitrate ?: 0,
-+                player.realtimeFrameRate ?: player.metadata.video?.frameRate ?: 0f, !smartVerified,
-+            )
-+            smartVerified = true
 +        }
 +    }
 +
-+    /**
-+     * An error / playback stall / sustained buffering on aggregated live channels.
-+     * Visit each candidate at most once per automatic failover chain. A user action resets the chain.
-+     */
++    /** Each enabled candidate is tried at most once per round. Keep partially playable
++     * video if all fail, and retry after a cooldown rather than leaving a frozen preference. */
 +    private fun handleSmartFailure(): Boolean {
 +        if (!smartLiveActive()) return false
 +        if (videoPlayerState.isPlaybackSuspended) return true
-+        cancelSmartJobs()
-+        smartReadyMs = null
 +        if (_currentChannel.lineList.size <= 1) {
 +            if (smartTriedLines.add(_currentChannelLineIdx)) SmartLiveLineHistory.failed(currentChannelLine)
 +            return false
 +        }
 +        if (!smartTriedLines.add(_currentChannelLineIdx)) return true
 +        SmartLiveLineHistory.failed(currentChannelLine)
++        smartVerified = false
 +        val next = SmartLiveLineHistory.rank(
 +            _currentChannel.lineList,
 +            settingsViewModel.iptvChannelLineDisabledUrlList,
 +            smartTriedLines,
 +        ).firstOrNull()
 +        if (next != null) {
++            log.i("智能换线：第 ${_currentChannelLineIdx + 1} 条实播不稳定，尝试第 ${next + 1} 条")
 +            changeCurrentChannel(_currentChannel, next, persistFusionLine = false, smartFailover = true)
 +        } else {
-+            log.w("聚合频道可用线路本轮已全部尝试：${_currentChannel.name}")
-+            // Report the terminal state without scheduling another retry; the tried set prevents recursion.
-+            if (videoPlayerState.error == null) videoPlayerState.triggerError("LIVE_LINES_EXHAUSTED")
++            smartExhaustedAt = SystemClock.elapsedRealtime()
++            log.w("聚合频道本轮线路均已尝试，冷却后可重新检测：${_currentChannel.name}")
 +        }
 +        return true
 +    }
@@ -2191,7 +2334,7 @@ index ca45efe..7f34c03 100644
      /** 停滞自动重载计数与时间戳（见 [INTERRUPT_RELOAD_WINDOW_MS] / [MAX_INTERRUPT_RELOADS]） */
      private var interruptReloadAttempts = 0
      private var lastInterruptReloadAtMs = 0L
-@@ -451,12 +532,23 @@ class MainContentState(
+@@ -451,12 +557,19 @@ class MainContentState(
          }
  
      private fun registerPlayerListeners() {
@@ -2206,16 +2349,12 @@ index ca45efe..7f34c03 100644
 +            if (smartLiveActive()) {
 +                if (smartReadyMs == null) smartReadyMs =
 +                    (SystemClock.elapsedRealtime() - smartStartedAt).coerceAtLeast(0L)
-+                if (!videoPlayerState.isBuffering) {
-+                    smartBufferJob?.cancel()
-+                    smartBufferJob = null
-+                    scheduleSmartStable()
-+                }
++
 +            }
              // 离开融合频道（或融合频道已删除）：新线路就绪才取消画面一路的静音，免得旧台原声先冒出来
              if (fusionSession == null) videoPlayerState.fusionMuted = false
              settingsViewModel.iptvChannelLinePlayableUrlList += currentChannelLine.url
-@@ -467,7 +559,8 @@ class MainContentState(
+@@ -467,7 +580,8 @@ class MainContentState(
          }
  
          videoPlayerState.onError {
@@ -2225,7 +2364,7 @@ index ca45efe..7f34c03 100644
  
              settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
              settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
-@@ -489,7 +582,8 @@ class MainContentState(
+@@ -489,7 +603,8 @@ class MainContentState(
          }
  
          videoPlayerState.onInterrupt {
@@ -2235,32 +2374,11 @@ index ca45efe..7f34c03 100644
              val now = System.currentTimeMillis()
              if (now - lastInterruptReloadAtMs > INTERRUPT_RELOAD_WINDOW_MS) {
                  interruptReloadAttempts = 0
-@@ -521,6 +615,28 @@ class MainContentState(
+@@ -521,6 +636,7 @@ class MainContentState(
          }
  
          videoPlayerState.onIsBuffering { isBuffering ->
 +            if (registeredPlayer !== videoPlayerState) return@onIsBuffering
-+            if (smartLiveActive()) {
-+                if (isBuffering) {
-+                    if (smartReadyMs != null && !registeredPlayer.isPlaybackSuspended && smartBufferJob?.isActive != true) {
-+                        SmartLiveLineHistory.stalled(currentChannelLine)
-+                    }
-+                    smartStableJob?.cancel()
-+                    smartBufferJob?.cancel()
-+                    val attempt = smartAttempt
-+                    smartBufferJob = coroutineScope.launch {
-+                        delay(if (smartReadyMs == null) 20_000L else 12_000L)
-+                        if (attempt == smartAttempt && registeredPlayer === videoPlayerState &&
-+                            smartLiveActive() && !registeredPlayer.isPlaybackSuspended &&
-+                            registeredPlayer.isBuffering
-+                        ) handleSmartFailure()
-+                    }
-+                } else {
-+                    smartBufferJob?.cancel()
-+                    smartBufferJob = null
-+                    scheduleSmartStable()
-+                }
-+            }
              if (isBuffering) {
                  _isTempChannelScreenVisible = true
              } else {
@@ -2273,20 +2391,22 @@ index ca45efe..7f34c03 100644
      ) {
          val isFusion = FusionListOps.fusionIdOf(channel) != null
          if (isFusion && playbackEpgProgramme != null) {
-@@ -885,6 +1003,12 @@ class MainContentState(
+@@ -885,6 +1003,14 @@ class MainContentState(
              }
              return
          }
 +        cancelSmartJobs()
 +        if (!smartFailover || channel != _currentChannel) smartTriedLines.clear()
 +        smartAttempt++
++        val playbackAttempt = smartAttempt
++        smartExhaustedAt = 0L
 +        smartVerified = false
 +        smartReadyMs = null
 +        smartStartedAt = SystemClock.elapsedRealtime()
          // 校准页开着时换到了别的台（预约到点、语音换台等）：这次校准作废
          fusionCalibration?.let { calibration ->
              if (FusionListOps.fusionIdOf(channel) != calibration.fusion.id) closeFusionCalibration()
-@@ -917,7 +1041,9 @@ class MainContentState(
+@@ -917,7 +1043,9 @@ class MainContentState(
          }
  
          if (!transientPlayback) settingsViewModel.iptvChannelLastPlayLineIdx = realLineIdx
@@ -2297,7 +2417,15 @@ index ca45efe..7f34c03 100644
              settingsViewModel.iptvChannelLinePlayableUrlList -= currentChannelLine.url
              settingsViewModel.iptvChannelLinePlayableHostList -= currentChannelLine.url.urlHost()
          }
-@@ -1235,6 +1361,7 @@ class MainContentState(
+@@ -1075,6 +1203,7 @@ class MainContentState(
+             applyVideoPlayConfig(settingsViewModel, line.playableUrl)
+             videoPlayerState.prepare(line, isReplay = playbackEpgProgramme != null, replayWindowMs = _replayWindowMs)
+         }
++        if (playbackAttempt == smartAttempt && playbackEpgProgramme == null) startSmartWatchdog()
+     }
+ 
+     fun changeCurrentChannelToPrev() {
+@@ -1235,6 +1364,7 @@ class MainContentState(
  
      /** 播放页销毁（MainContentState 被丢弃）：释放声音一路，连同复用的 Media3 播放器 */
      fun releaseFusionPlayers() {
@@ -2305,7 +2433,7 @@ index ca45efe..7f34c03 100644
          releaseFusion()
          fusionAudioPlayerPool.release()
      }
-@@ -1395,6 +1522,7 @@ class MainContentState(
+@@ -1395,6 +1525,7 @@ class MainContentState(
       */
      private fun currentChannelGroupConfig(): Map<String, String> {
          if (!Configs.iptvChannelGroupConfigEnable) return emptyMap()
@@ -2314,10 +2442,21 @@ index ca45efe..7f34c03 100644
          return runCatching {
              val channelGroupList = channelGroupListProvider()
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt b/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
-index 032c1d1..aa97ce7 100644
+index 032c1d1..2c21269 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
 +++ b/tv/src/main/java/com/github/mytv/android/ui/screensold/videoplayer/VideoPlayerState.kt
-@@ -219,6 +219,10 @@ class VideoPlayerState(
+@@ -71,6 +71,10 @@ class VideoPlayerState(
+     /** 正在缓冲；短于 [Constants.UI_BUFFERING_INDICATOR_DELAY] 的缓冲不上屏 */
+     var isBuffering by mutableStateOf(false)
+ 
++    // Raw buffering is not delayed for the UI indicator.
++    internal var isActuallyBuffering = false
++        private set
++
+     private var bufferingIndicatorJob: Job? = null
+ 
+     /** 正在播放 */
+@@ -219,6 +223,10 @@ class VideoPlayerState(
      /** 实测实时帧率；声明帧率缺失时回退用，未起播时为 null */
      var realtimeFrameRate by mutableStateOf<Float?>(null)
  
@@ -2328,15 +2467,17 @@ index 032c1d1..aa97ce7 100644
      /** 领先字幕实际领先量（毫秒）；未走领先识别时为 null */
      var asrAheadLeadMs by mutableStateOf<Long?>(null)
  
-@@ -235,6 +239,7 @@ class VideoPlayerState(
+@@ -235,6 +243,9 @@ class VideoPlayerState(
  
      fun prepare(line: ChannelLine, isReplay: Boolean = false, replayWindowMs: Long = 0L) {
          latestPlaybackRequest = PlaybackRequest(line, isReplay, replayWindowMs)
 +        observedVideoHeight = 0
++        isActuallyBuffering = false
++        isPlaying = false
          val wasSuspended = isPlaybackSuspended
          userPaused = false
          if (!foregroundPlaybackAllowed) {
-@@ -586,6 +591,7 @@ class VideoPlayerState(
+@@ -586,6 +597,7 @@ class VideoPlayerState(
              if (width > 0 && height > 0) {
                  videoWidth = width
                  videoHeight = height
@@ -2344,6 +2485,14 @@ index 032c1d1..aa97ce7 100644
                  aspectRatio = width.toFloat() / height
                  cachedEnhancementView?.setVideoSize(width, height)
              }
+@@ -623,6 +635,7 @@ class VideoPlayerState(
+             displayMode = defaultDisplayModeProvider()
+         }
+         instance.onBuffering {
++            isActuallyBuffering = it
+             if (it) clearError()
+             notifySync(if (it) SyncEvent.BUFFERING_START else SyncEvent.BUFFERING_END)
+             publishBuffering(it)
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
 index f63572c..2bd99e1 100644
 --- a/tv/src/main/java/com/github/mytv/android/ui/utils/Configs.kt
@@ -2608,10 +2757,10 @@ index a5db038..51b2062 100644
              if (!source.isAggregate) return@withContext readChannelGroupListCache(source)
 diff --git a/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
 new file mode 100644
-index 0000000..5c3190f
+index 0000000..74da4c3
 --- /dev/null
 +++ b/tv/src/main/java/com/github/mytv/android/ui/utils/SmartLiveLineHistory.kt
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,134 @@
 +package com.github.mytv.android.ui.utils
 +
 +import android.content.Context
@@ -2691,12 +2840,17 @@ index 0000000..5c3190f
 +    }
 +
 +    fun sample(line: ChannelLine): LiveLineRanking.Sample? = runCatching { read(id(line)) }.getOrNull()
++    fun isVerified(line: ChannelLine): Boolean = sample(line)?.let {
++        it.stableAt > 0 && it.failedAt < it.stableAt &&
++            System.currentTimeMillis() - it.stableAt in 0 until LiveLineRanking.SUCCESS_TTL_MS
++    } ?: false
++
 +    fun describe(line: ChannelLine): String {
 +        val sample = sample(line) ?: return "未实播验证"
 +        val now = System.currentTimeMillis()
 +        val fields = mutableListOf<String>()
 +        if (sample.failedAt > sample.stableAt && now - sample.failedAt in 0 until LiveLineRanking.FAILURE_COOLDOWN_MS) {
-+            fields += if (sample.consecutiveFailures >= 2) "多次播放失败 · 可重试" else "疑似播放超时 · 可重试"
++            fields += if (sample.consecutiveFailures >= 2) "多次播放失败 · 可重试" else "实播不稳定 · 可重试"
 +        } else if (sample.stableAt > 0 && now - sample.stableAt in 0 until LiveLineRanking.SUCCESS_TTL_MS) {
 +            fields += "实播验证"
 +        } else fields += "待复测"
